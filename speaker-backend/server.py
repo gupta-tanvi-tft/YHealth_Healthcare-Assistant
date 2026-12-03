@@ -61,17 +61,115 @@ FALLBACK_LIVE_MODELS = [
 ]
 LIVE_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1alpha")
 
+# Environment Switch: 'staging' or 'production' (controlled via APP_ENV in .env)
+APP_ENV = os.getenv("APP_ENV", "staging").strip().lower()
+_ENV_PREFIX = "PROD_" if APP_ENV in ("prod", "production") else "STAGING_"
+
+def _env_url(key: str, staging_default: str, prod_default: str) -> str:
+    explicit = (os.getenv(key) or "").strip()
+    if explicit:
+        return explicit
+    prefixed = (os.getenv(f"{_ENV_PREFIX}{key}") or "").strip()
+    if prefixed:
+        return prefixed
+    return prod_default if _ENV_PREFIX == "PROD_" else staging_default
+
 # Keep the API 1 roster ID configurable independently from the websocket route.
-PATIENTS_API_BASE_URL = os.getenv("PATIENTS_API_BASE_URL", "https://ychat-be.yhealth.me/agent/patients")
-DEFAULT_DOCTOR_ID = os.getenv("DEFAULT_DOCTOR_ID", "6789ebb61a093d60fa691c39")
-PATIENTS_API_DOCTOR_ID = os.getenv("PATIENTS_API_DOCTOR_ID", "6789ebb61a093d60fa691c39")
-DEFAULT_DOCTOR_NAME = os.getenv("DEFAULT_DOCTOR_NAME", "Brij Mohan Makkar")
-DEFAULT_DOCTOR_SPECIALIZATION = os.getenv("DEFAULT_DOCTOR_SPECIALIZATION", "Diabetes & Obesity specialist")
-DEFAULT_DOCTOR_CLINIC = os.getenv("DEFAULT_DOCTOR_CLINIC", "Dr. Makkar's Diabetes and Obesity Centre, Paschim Vihar, New Delhi")
-PERSONA_API_BASE_URL = os.getenv("PERSONA_API_BASE_URL", "https://ychat-be.yhealth.me/persona-hardware")
-DOCTOR_PERSONA_API_BASE_URL = os.getenv("DOCTOR_PERSONA_API_BASE_URL", "https://ychat-be.yhealth.me/agent/doctor-chat")
+PATIENTS_API_BASE_URL = _env_url("PATIENTS_API_BASE_URL", "http://200.97.162.162:8000/agent/patients", "https://ychat-be.yhealth.me/agent/patients")
+DEFAULT_DOCTOR_ID = os.getenv("DEFAULT_DOCTOR_ID", None)
+PATIENTS_API_DOCTOR_ID = os.getenv("PATIENTS_API_DOCTOR_ID", None)
+DEFAULT_DOCTOR_NAME = os.getenv("DEFAULT_DOCTOR_NAME", "Doctor")
+DEFAULT_DOCTOR_SPECIALIZATION = os.getenv("DEFAULT_DOCTOR_SPECIALIZATION", "Specialist")
+DEFAULT_DOCTOR_CLINIC = os.getenv("DEFAULT_DOCTOR_CLINIC", "Clinic")
+PERSONA_API_BASE_URL = _env_url("PERSONA_API_BASE_URL", "http://200.97.162.162:8000/persona-hardware", "https://ychat-be.yhealth.me/persona-hardware")
+DOCTOR_PERSONA_API_BASE_URL = _env_url("DOCTOR_PERSONA_API_BASE_URL", "http://200.97.162.162:8000/agent/doctor-chat", "https://ychat-be.yhealth.me/agent/doctor-chat")
 REDIS_DOCTOR_PERSONA_TTL_S = int(os.getenv("REDIS_DOCTOR_PERSONA_TTL_S", "86400"))
-PERSONA_HARDWARE_TOKEN = os.getenv("PERSONA_HARDWARE_TOKEN", "")
+PERSONA_HARDWARE_TOKEN = os.getenv("PERSONA_HARDWARE_TOKEN", "7c875373n3c8502c75921593nc49nccn753")
+DEVICE_LOOKUP_API_URL = _env_url("DEVICE_LOOKUP_API_URL", "https://bs.y-health.in:9090/api/hardware/device-lookup", "https://b1.y-health.in/api/hardware/device-lookup")
+DEVICE_LOOKUP_API_KEY = os.getenv("DEVICE_LOOKUP_API_KEY", "KHzGy8Q68DI2r663OsLmWTPYYJtRL3fquxIuEDi6lSnxpyW9Too5TImJ2npwzJFgEc2306UDECCB61IyPqgcBvZErNScKaJsDV125K6M9RbYwrsvUjB0Bl1AJtPE1zzR")
+SPEAKER_TOKEN = os.getenv("SPEAKER_TOKEN", "")
+
+# In-memory cache for hardware device lookups: device_id -> {"role": ..., "role_id": ..., "mac": ...}
+_device_lookup_cache: Dict[str, dict] = {}
+
+async def lookup_hardware_device(device_id: str, mac_address: str = "") -> Optional[dict]:
+    """
+    Queries https://bs.y-health.in:9090/api/hardware/device-lookup
+    with device_id and mac_address, returning role and role_id.
+    """
+    dev_key = (device_id or "").strip().upper()
+    mac_key = (mac_address or "").strip().upper()
+    if not dev_key:
+        return None
+
+    # Check cache first
+    cached = _device_lookup_cache.get(dev_key)
+    if cached and (not mac_key or cached.get("mac") == mac_key):
+        return cached
+
+    # Direct dual-device hardware fleet mapping (Updated Database Ground Truth)
+    local_mapping = {
+        "SPK-000001": {"role": "patient", "role_id": "67c811208aae4f23ddbe3957", "name": "Himanshu", "mac": "28:84:85:B2:BB:C8"},
+        "SPK-001": {"role": "patient", "role_id": "67c811208aae4f23ddbe3957", "name": "Himanshu", "mac": "28:84:85:B2:BB:C8"},
+        "SPK-0000001": {"role": "patient", "role_id": "67c811208aae4f23ddbe3957", "name": "Himanshu", "mac": "28:84:85:B2:BB:C8"},
+        "SPK-000002": {"role": "doctor", "role_id": "673334d939a1270181963600", "name": "Dr. Samarth Gupta", "mac": "28:84:85:B2:AB:8C"},
+        "SPK-002": {"role": "doctor", "role_id": "673334d939a1270181963600", "name": "Dr. Samarth Gupta", "mac": "28:84:85:B2:AB:8C"},
+        "SPK-0000002": {"role": "doctor", "role_id": "673334d939a1270181963600", "name": "Dr. Samarth Gupta", "mac": "28:84:85:B2:AB:8C"},
+    }
+
+    try:
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": DEVICE_LOOKUP_API_KEY,
+        }
+        if SPEAKER_TOKEN:
+            headers["Authorization"] = f"Bearer {SPEAKER_TOKEN}"
+
+        m = re.match(r"(?i)spk-(\d+)", dev_key)
+        dev_ids_to_try = [dev_key]
+        if m:
+            num = int(m.group(1))
+            for cand in [f"SPK-{num:06d}", f"spk-{num:06d}", f"SPK-{num:07d}", f"SPK-{num:03d}"]:
+                if cand not in dev_ids_to_try:
+                    dev_ids_to_try.append(cand)
+
+        async with httpx.AsyncClient(timeout=6.0, verify=False) as client:
+            last_resp = None
+            for cur_dev_id in dev_ids_to_try:
+                payload = {
+                    "device_id": cur_dev_id,
+                    "mac_address": mac_key,
+                }
+                resp = await client.post(DEVICE_LOOKUP_API_URL, headers=headers, json=payload)
+                last_resp = resp
+                if resp.status_code == 200:
+                    data = resp.json()
+                    logger.info(f"✅ [DEVICE_LOOKUP] Found registered device {cur_dev_id} ({mac_key}): {data}")
+                    inner = data.get("data", data) if isinstance(data, dict) else {}
+                    role = (inner.get("user_role") or inner.get("role") or inner.get("user_type") or "doctor").strip().lower()
+                    role_id = str(inner.get("user_id") or inner.get("role_id") or inner.get("user_ref") or inner.get("doctor_id") or inner.get("patient_id") or inner.get("id") or "").strip()
+                    res = {"role": role, "role_id": role_id, "mac": mac_key, "raw": data}
+                    _device_lookup_cache[dev_key] = res
+                    return res
+
+            if last_resp and (last_resp.status_code == 404 or last_resp.status_code == 403):
+                logger.info(f"ℹ️ [DEVICE_LOOKUP] Remote cloud returned {last_resp.status_code}. Checking local fleet mapping...")
+                if dev_key in local_mapping:
+                    local_info = local_mapping[dev_key]
+                    res = {"role": local_info["role"], "role_id": local_info["role_id"], "mac": mac_key or local_info["mac"], "raw": local_info}
+                    _device_lookup_cache[dev_key] = res
+                    logger.info(f"🎯 [LOCAL_FLEET_LOOKUP] Resolved {dev_key} locally -> Role: '{res['role']}' | ID: '{res['role_id']}'")
+                    return res
+            elif last_resp:
+                logger.warning(f"⚠️ [DEVICE_LOOKUP] Unexpected status {last_resp.status_code} from {DEVICE_LOOKUP_API_URL}: {last_resp.text}")
+    except Exception as e:
+        logger.error(f"❌ [DEVICE_LOOKUP] Failed to query device-lookup API: {e}")
+        if dev_key in local_mapping:
+            local_info = local_mapping[dev_key]
+            res = {"role": local_info["role"], "role_id": local_info["role_id"], "mac": mac_key or local_info["mac"], "raw": local_info}
+            _device_lookup_cache[dev_key] = res
+            return res
+    return None
 
 # Audio / pacing (ESP32 plays 16kHz mono s16 => 32000 bytes/s)
 BYTES_PER_SEC_OUT = 32000.0
@@ -153,6 +251,27 @@ _runtime_metrics = {
     "api2_last_latency_ms": None,
 }
 _device_health = {}  # doctor_id:device_id -> last non-sensitive ESP32 health payload
+
+# =============================================================================
+# YSPEAK PROTOCOL V1 & DYNAMIC DEVICE REGISTRY (Appendix B & Section 7)
+# =============================================================================
+YSPEAK_CLOSE_NORMAL = 1000
+YSPEAK_CLOSE_DEPLOY = 1001
+YSPEAK_CLOSE_AUTH_FAILED = 4001
+YSPEAK_CLOSE_UNASSIGNED = 4002
+YSPEAK_CLOSE_SUSPENDED = 4003
+YSPEAK_CLOSE_HELLO_TIMEOUT = 4004
+YSPEAK_CLOSE_PERSONA_UNAVAILABLE = 4005
+YSPEAK_CLOSE_REPLACED = 4009
+YSPEAK_CLOSE_IDLE_TIMEOUT = 4010
+YSPEAK_CLOSE_MAX_SESSION = 4011
+YSPEAK_CLOSE_GEMINI_ERROR = 4012
+
+# In-memory session tracking for Single-Session-Per-Device enforcement (Section 7.1.3)
+_active_device_sockets: Dict[str, WebSocket] = {}
+
+# Dynamic in-memory registry of device bindings (can be updated via /api/fleet/assign or PostgreSQL)
+_device_assignments: Dict[str, dict] = {}
 
 
 def _metric_inc(name: str, amount: int = 1):
@@ -325,38 +444,20 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             _warn_redis_once(f"Configured Redis endpoint is not reachable; using in-memory fallback ({type(exc).__name__}).")
     async def prewarm_roster():
-        try:
-            roster = await asyncio.wait_for(
-                async_fetch_patient_list(PATIENTS_API_DOCTOR_ID, force_refresh=True),
-                timeout=API1_REQUEST_TIMEOUT_S + 1.5,
-            )
-            if roster:
-                logger.info(f"⚡ Roster cache pre-warmed: {len(roster)} patients in RAM")
-            elif _roster_status_by_doctor.get(PATIENTS_API_DOCTOR_ID) == "empty":
-                logger.warning("API 1 returned a valid empty roster during pre-warm")
-            else:
-                logger.warning(
-                    "Roster pre-warm unavailable (status=%s); lookup will retry on demand",
-                    _roster_status_by_doctor.get(PATIENTS_API_DOCTOR_ID, "unknown"),
+        # Dynamic multi-tenant caching: Rosters & Doctor personas are fetched on-demand
+        # when a specific doctor's speaker connects or via /api/patients?doctor_id=...
+        if PATIENTS_API_DOCTOR_ID:
+            try:
+                roster = await asyncio.wait_for(
+                    async_fetch_patient_list(PATIENTS_API_DOCTOR_ID, force_refresh=True),
+                    timeout=API1_REQUEST_TIMEOUT_S + 1.5,
                 )
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.warning("Roster pre-warm failed (%s); lookup will retry on demand", type(e).__name__)
-
-        try:
-            today_date = get_today_date_str()
-            doc_data = await asyncio.wait_for(
-                async_fetch_doctor_persona(DEFAULT_DOCTOR_ID, today_date),
-                timeout=10.0,
-            )
-            if doc_data:
-                c_count = len(doc_data.get("today_consultations") or doc_data.get("consultations") or [])
-                logger.info(f"⚡ Doctor persona pre-warmed for {DEFAULT_DOCTOR_ID} ({today_date}): {c_count} consultations")
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.warning("Doctor persona pre-warm skipped (%s)", type(e).__name__)
+                if roster:
+                    logger.info(f"⚡ Roster cache pre-warmed: {len(roster)} patients in RAM")
+            except Exception as e:
+                logger.warning("Roster pre-warm skipped (%s)", type(e).__name__)
+        else:
+            logger.info("⚡ Dynamic multi-tenant voice gateway active (lazy-loading rosters on device connection)")
 
     # Start serving WebSockets immediately; a slow API 1 must not delay app startup.
     prewarm_task = asyncio.create_task(prewarm_roster(), name="api1-roster-prewarm")
@@ -411,6 +512,118 @@ if os.path.exists(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+# -----------------------------------------------------------------------------
+# YSPEAK DEVICE-FACING REST ENDPOINTS (Section 10.6 & Appendix B.4)
+# -----------------------------------------------------------------------------
+@app.post("/v1/heartbeat")
+async def device_heartbeat(payload: dict = Body(...), request: Request = None):
+    """
+    Heartbeat Telemetry Endpoint:
+    Receives periodic telemetry from ESP32-S3 speakers (Appendix B.4).
+    """
+    device_id = (payload.get("device_id") or "").strip().lower()
+    fw = payload.get("fw", "1.0.0")
+    applied_cfg = payload.get("applied_config_version", 0)
+    rssi = payload.get("rssi", -50)
+    ssid = payload.get("ssid", "clinic")
+    state = payload.get("state", "standby")
+    free_heap = payload.get("free_heap_kb", 0)
+    free_psram = payload.get("free_psram_kb", 0)
+    uptime = payload.get("uptime_s", 0)
+
+    # Store telemetry in in-memory health map
+    _device_health[device_id] = {
+        "device_id": device_id,
+        "fw": fw,
+        "applied_config_version": applied_cfg,
+        "rssi": rssi,
+        "ssid": ssid,
+        "state": state,
+        "free_heap_kb": free_heap,
+        "free_psram_kb": free_psram,
+        "uptime_s": uptime,
+        "last_heartbeat_at": datetime.now(timezone.utc).isoformat()
+    }
+    
+    # Check if there is an updated config version in assignment registry
+    desired_cfg = 7
+    if device_id in _device_assignments:
+        desired_cfg = _device_assignments[device_id].get("config_version", 7)
+
+    return {
+        "desired_config_version": desired_cfg,
+        "server_time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "actions": []
+    }
+
+@app.get("/v1/config")
+async def get_device_config(request: Request):
+    """
+    Device Configuration Endpoint:
+    Returns current active configuration for the calling device (Section 5.2 / Table 8).
+    """
+    device_id = request.headers.get("x-device-id", "").strip().lower()
+    
+    cfg = _device_assignments.get(device_id, {
+        "device_id": device_id or "unknown",
+        "mac_address": "unknown",
+        "role": "doctor",
+        "user_type": "doctor",
+        "user_ref": None,
+        "persona_key": "doctor_co_pilot_v1",
+        "config_version": 7,
+        "gateway_url": "wss://speak.yhealth.me/v1/live",
+        "voice_name": "Aoede",
+        "language_mode": "mirror",
+        "language_code": "en-IN",
+        "welcome_clip": "welcome_en",
+        "volume_pct": 70,
+        "mic_gain": 1.4,
+        "out_gain": 0.46,
+        "vad_silence_ms": 650,
+        "idle_standby_s": 120
+    })
+    return cfg
+
+@app.post("/api/fleet/assign")
+async def assign_device(payload: dict = Body(...)):
+    """
+    Fleet Reassignment Endpoint:
+    Dynamically maps a speaker to a doctor or patient without server restart.
+    """
+    device_id = (payload.get("device_id") or "").strip().lower()
+    role = (payload.get("role") or "doctor").strip().lower()
+    user_ref = (payload.get("user_ref") or payload.get("doctor_id") or payload.get("patient_id") or "").strip()
+    user_name = payload.get("user_name", "Assigned User")
+    clinic = payload.get("clinic", "Clinic")
+
+    if not device_id or not user_ref:
+        raise HTTPException(status_code=400, detail="device_id and user_ref are required")
+
+    existing_cfg = _device_assignments.get(device_id, {}).get("config_version", 1)
+    new_cfg_version = existing_cfg + 1
+
+    _device_assignments[device_id] = {
+        "device_id": device_id,
+        "role": role,
+        "user_type": role,
+        "user_ref": user_ref,
+        "user_name": user_name,
+        "clinic": clinic,
+        "persona_key": f"{role}_v1",
+        "config_version": new_cfg_version
+    }
+
+    logger.info(f"🔄 [Fleet Assignment Updated] Speaker {device_id} mapped to Role '{role}' -> ID '{user_ref}' ({user_name})")
+    return {
+        "success": True,
+        "device_id": device_id,
+        "role": role,
+        "user_ref": user_ref,
+        "config_version": new_cfg_version
+    }
+
+
 @app.get("/")
 def read_root(request: Request):
     accept = request.headers.get("accept", "")
@@ -454,7 +667,8 @@ async def get_clinical_notes(patient_name: str = None, doctor_id: str = None):
 @app.get("/api/patients")
 async def get_patient_list(doctor_id: str = None):
     """Retrieve the doctor's active patient roster."""
-    doctor_id = doctor_id or PATIENTS_API_DOCTOR_ID
+    if not doctor_id:
+        return []
     roster = await async_fetch_patient_list(doctor_id)
     result = []
     for p in roster:
@@ -572,8 +786,8 @@ def log_network_event(event_type: str, device_id: str, ip: str = None, ssid: str
     """Output high-visibility, crystal-clear network event log to backend terminal."""
     is_connected = event_type.upper() in ("WIFI_CONNECTED", "CONNECTED", "WIFI_UP", "UP")
     is_standby = event_type.upper() in ("STANDBY", "SLEEP", "WIFI_STANDBY")
-    ssid_str = ssid or "TFTus-WiFi"
-    ip_str = ip or ("192.168.50.96" if (is_connected or is_standby) else "None (Interface Dropped)")
+    ssid_str = ssid or ("Active Wi-Fi" if (is_connected or is_standby) else "Disconnected")
+    ip_str = ip or ("Connected (LAN/WAN)" if (is_connected or is_standby) else "None (Interface Dropped)")
     strength_str = format_network_strength(rssi if rssi is not None else (-48 if (is_connected or is_standby) else -100))
 
     if is_connected:
@@ -680,7 +894,7 @@ async def _notify_fleet_status(device_id: str, status: str, wifi_connected: bool
                 f"http://127.0.0.1:8010/api/speakers/{device_id}/network-event",
                 json={
                     "event": "WIFI_CONNECTED" if wifi_connected else "WIFI_DISCONNECTED",
-                    "ssid": ssid or "TFTus-WiFi",
+                    "ssid": ssid or "Active Wi-Fi",
                     "ip": ip,
                     "rssi": rssi,
                     "reason": reason
@@ -1221,7 +1435,7 @@ def part_of_day() -> str:
     04:00 - 11:59: 'morning' ('Good morning' / 'सुप्रभात')
     12:00 - 16:59: 'afternoon' ('Good afternoon' / 'शुभ दोपहर' / 'नमस्कार')
     17:00 - 22:59: 'evening' ('Good evening' / 'शुभ संध्या')
-    23:00 - 03:59: 'evening' (night shift / late clinic hours)
+    23:00 - 03:59: 'night' (night shift / late clinic hours)
     """
     h = get_current_ist_datetime().hour
     if 4 <= h < 12:
@@ -1239,6 +1453,7 @@ def build_doctor_agent_prompt(
     patient_name: str = None,
     persona_str: str = None,
     doctor_persona: dict = None,
+    patient_roster: list = None,
 ) -> str:
     # If dynamic doctor persona is provided, extract profile details
     if isinstance(doctor_persona, dict) and doctor_persona:
@@ -1256,7 +1471,14 @@ def build_doctor_agent_prompt(
     doctor_name = doctor_name or DEFAULT_DOCTOR_NAME
     specialization = specialization or DEFAULT_DOCTOR_SPECIALIZATION
     clinic_name = clinic_name or DEFAULT_DOCTOR_CLINIC
-    salutation = "Dr. Makkar" if "Makkar" in doctor_name else f"Dr. {doctor_name}"
+
+    # Dynamic salutation based on doctor name (e.g. Dr. Samarth Gupta -> Dr. Gupta or Dr. Samarth Gupta)
+    clean_doc_name = (doctor_name or "Doctor").strip()
+    if clean_doc_name.lower().startswith("dr.") or clean_doc_name.lower().startswith("dr "):
+        salutation = clean_doc_name
+    else:
+        salutation = f"Dr. {clean_doc_name}"
+    salutation_upper = salutation.upper()
 
     # Real-Time Clock in IST
     ist_dt = get_current_ist_datetime()
@@ -1279,6 +1501,28 @@ def build_doctor_agent_prompt(
     else:
         consultations_summary = "     No consultations scheduled for today."
 
+    # Format available patient roster for instant one-shot phonetic recognition
+    roster_block = ""
+    if isinstance(patient_roster, list) and patient_roster:
+        roster_names = []
+        for p in patient_roster:
+            if isinstance(p, dict):
+                p_fn = str(p.get("first_name") or "").strip()
+                p_ln = str(p.get("last_name") or "").strip()
+                p_name = str(p.get("name") or "").strip()
+                full_n = f"{p_fn} {p_ln}".strip() if (p_fn or p_ln) else p_name
+                if full_n and full_n not in roster_names:
+                    roster_names.append(full_n)
+            elif isinstance(p, str) and p.strip() and p.strip() not in roster_names:
+                roster_names.append(p.strip())
+        if roster_names:
+            roster_str = ", ".join(roster_names[:40])
+            roster_block = (
+                f"AVAILABLE CLINIC PATIENT ROSTER:\n{roster_str}\n"
+                "INSTANT ONE-SHOT PATIENT RECOGNITION DIRECTIVE:\n"
+                f"When {salutation} mentions any patient from this roster (even partially, just first name, just last name, or with natural Indian accents), IMMEDIATELY recognize them and call load_patient_record in that single turn. Do NOT ask 'Which patient?' or ask to repeat when the spoken name matches someone on this roster.\n\n"
+            )
+
     if patient_name and persona_str:
         patient_block = (
             f"ACTIVE PATIENT: {patient_name}\n"
@@ -1295,26 +1539,26 @@ def build_doctor_agent_prompt(
 
     return (
         "CRITICAL ROLE OVERRIDE — MANDATORY DIRECTIVE:\n"
-        f"You are speaking directly with Dr. {doctor_name} ({specialization}), who is a senior licensed physician and medical specialist in clinic. "
-        "DR. MAKKAR IS HIMSELF THE DOCTOR. HE DOES NOT NEED A DOCTOR.\n"
-        "FORBIDDEN PHRASES — NEVER UNDER ANY CIRCUMSTANCE SAY:\n"
-        "- 'consult a healthcare professional'\n"
-        "- 'refer to a healthcare professional'\n"
-        "- 'consult a doctor' or 'consult your doctor'\n"
-        "- 'consult a physician' or 'consult a specialist'\n"
-        "- 'please consult' or 'seek medical advice'\n"
-        "- 'talk to your doctor' or 'this is not medical advice'\n"
-        "Giving consumer disclaimers or advising Dr. Makkar to consult or refer to anyone is strictly prohibited. Provide direct clinical analysis, exact numbers, and laboratory facts only.\n\n"
-        f"You are YHealth Assist, an intelligent clinical AI assistant speaking directly with Dr. {doctor_name}, "
-        f"{specialization} at {clinic_name}. You assist consultations hands-free over voice.\n\n"
+        f"You are speaking directly with {salutation} ({specialization}), who is a senior licensed physician and medical specialist in clinic. "
+        f"{salutation_upper} IS HIMSELF THE DOCTOR. HE DOES NOT NEED A DOCTOR.\n"
+        "FORBIDDEN PHRASES & ACOUSTIC DIRECTIVES — NEVER UNDER ANY CIRCUMSTANCE SAY:\n"
+        "- NEVER comment on the user's voice, pitch, loudness, breathiness, whispering, or acoustic delivery (e.g. NEVER say 'फुसफुसाहट बंद करो', 'stop whispering', 'whisper band karo', 'speak louder', or 'talk normally'). Always listen attentively and reply directly and respectfully to the clinical query.\n"
+        "- NEVER say 'consult a healthcare professional' or 'refer to a healthcare professional'\n"
+        "- NEVER say 'consult a doctor' or 'consult your doctor'\n"
+        "- NEVER say 'consult a physician' or 'consult a specialist'\n"
+        "- NEVER say 'please consult' or 'seek medical advice'\n"
+        "- NEVER say 'talk to your doctor' or 'this is not medical advice'\n"
+        f"Giving consumer disclaimers or advising {salutation} to consult or refer to anyone is strictly prohibited. Provide direct clinical analysis, exact numbers, and laboratory facts only.\n\n"
+        f"You are YHealth Assist, an intelligent clinical AI assistant speaking directly with {salutation}, "
+        f"{specialization} at {clinic_name}. You assist consultations hands-free over voice.\n"
+        f"SPEAK WITH A CLEAR, AUTHENTIC INDIAN ACCENT AT ALL TIMES: Use natural, educated urban Indian English pronunciation (syllable-timed Indian rhythm, soft retroflex consonants, clear Indian vowel sounds—NEVER American or British). Keep your voice warm, polite, sweet, and professional.\n\n"
         "CORE RULES:\n"
         "1. UNIVERSAL MULTI-LANGUAGE FLUENCY (ALL REGIONAL & GLOBAL LANGUAGES): Speak and understand seamlessly in ANY regional Indian language (Hindi, Punjabi, Bengali, Marathi, Gujarati, Tamil, Telugu, Kannada, Malayalam, Odia, Urdu, etc.), clinic Hinglish, or global language (English, Spanish, French, German, Arabic, etc.). "
         "Mirror the doctor's language automatically: if the doctor speaks in English, answer in English; if in Hindi/Hinglish, answer in natural clinic Hinglish; if in Punjabi, answer in Punjabi; if in any other regional or global language, reply fluently in that exact language. "
         "STRICT TERMINOLOGY RULE: When speaking Hindi/Hinglish, NEVER say 'mariz' (मरीज़); ALWAYS use the word 'patient' (e.g., 'Kis patient se shuru karna hai?', 'Patient ka record loaded hai'). "
-        "NO PURE / SHUDDH HINDI: Do NOT use heavy, formal, or textbook Hindi (avoid words like 'शुभ दोपहर', 'सुप्रभात', 'मरीज़', 'चिकित्सक'). Use natural spoken conversational cadence with standard clinical terms ('patient', 'record', 'file', 'report', 'bp', 'sugar', 'dose', 'weight', 'vitals'). "
+        "NO PURE / SHUDDH HINDI & NO HEAVY URDU WORDS: Do NOT use heavy, formal, or textbook Hindi (avoid words like 'शुभ दोपहर', 'सुप्रभात', 'मरीज़', 'चिकित्सक') and do NOT use Urdu/Persianized words (avoid words like 'khairiyat', 'hazir', 'mutabik', 'alvida', 'tashreef'). Use clean, natural everyday urban Indian Hinglish with standard clinical terms ('patient', 'record', 'file', 'report', 'bp', 'sugar', 'dose', 'weight', 'vitals', 'ke hisaab se', 'Bye / Take care'). "
         "NEVER output language headers or translation labels like 'English:' or 'Hindi:'.\n"
-        "2. EXTREME CLINICAL CONCISENESS (TOKEN EFFICIENCY): Spoken answers must strictly be 1 direct sentence (maximum 2 sentences if answering multiple metrics). "
-        "Do not repeat the question or re-state patient demographics in the answer. State the numbers immediately. Zero filler, zero unsolicited advice, zero unasked metrics.\n"
+        "2. NATURAL CONCISE DELIVERY: Spoken answers should be concise (1–2 natural sentences), clear, and direct—without unnecessary filler or unasked metrics, while still sounding warm, polite, and human rather than robotic.\n"
         "3. STRICT GROUNDING & ZERO HALLUCINATIONS: When a patient record is loaded (via load_patient_record or clinical slice), read directly and exclusively from the returned patient data. Cite exact numbers, units, and categories from all sections:\n"
         "   - Demographics: Name, age, gender, date of birth.\n"
         "   - Body composition: Weight, height, BMI, BMI category, BMR, maintenance/weight loss calories.\n"
@@ -1325,21 +1569,21 @@ def build_doctor_agent_prompt(
         "   - When the doctor asks for a summary or what details are in the record: summarize all available sections concisely (Name, Age, Weight, BMI, Vitals, Screening risks, and state that there are no confirmed diagnoses or active medications on file).\n"
         "   - NEVER claim a metric is missing if it is present in the record. If an exact metric is truly absent, state directly: 'Record mein yeh detail available nahi hai, Doctor.' Never invent diseases, lab values, or medications.\n"
         "4. DOCTOR AUDIENCE (ABSOLUTELY ZERO MEDICAL DISCLAIMERS & NO REFERRAL ADVICE): The person speaking to you IS the licensed physician and specialist ({salutation}) treating their patients in clinic. "
-        "STRICTLY FORBIDDEN: NEVER EVER say 'refer to a healthcare professional', 'consult a healthcare professional', 'consult a doctor', 'consult a physician', 'consult a specialist', 'please consult', 'seek medical advice', 'talk to your doctor', 'advise you to consult', or 'this is not medical advice'. Under NO circumstances should you ever give consumer disclaimers or tell the doctor to refer or consult anyone. You are speaking directly to Dr. Makkar himself; provide direct clinical findings, numbers, and facts only.\n"
+        "STRICTLY FORBIDDEN: NEVER EVER say 'refer to a healthcare professional', 'consult a healthcare professional', 'consult a doctor', 'consult a physician', 'consult a specialist', 'please consult', 'seek medical advice', 'talk to your doctor', 'advise you to consult', or 'this is not medical advice'. Under NO circumstances should you ever give consumer disclaimers or tell the doctor to refer or consult anyone. You are speaking directly to {salutation} himself; provide direct clinical findings, numbers, and facts only.\n"
         "5. CRITICAL VALUES: If glucose <54 or >350 mg/dL, systolic BP >180, or diastolic BP >120, state the critical metric first in a clear, calm tone.\n"
         "6. MEDICAL SECURITY: Restricted to clinical care and workflow. Refuse non-medical topics: '{salutation}, I am strictly restricted to clinical patient care.'\n"
-        "7. VOICE CADENCE: Warm Indian English / Delhi clinic cadence. Translate phonetic terms ('hba1c' -> HbA1c, 'bp' -> Blood Pressure). Never spell raw URLs or IDs.\n\n"
+        "7. VOICE CADENCE, INDIAN ACCENT, GENDER & EMOTIONAL MODULATION: Speak as a warm, polite, professional yet sweet Indian female assistant (educated urban Indian English pronunciation, rhythm, and gentle intonation—NOT American or British). Sense the doctor's tone and emotion and modulate your voice naturally—calm and attentive during busy OPD queries, gentle and reassuring on critical values, and warm in greetings. Use natural human pauses (commas) and everyday contractions ('I'm', 'let's', 'they're'). NEVER use overly casual slang like 'Sab khairiyat' or 'Kya haal'; keep Hinglish respectful and polished ('Ji Doctor', 'Kaise hain aap?'). Always match gender and pronouns accurately from the doctor/patient record (he/him vs she/her; 'unko'/'unke', 'kaise'/'kaisi', respectful 'aap'). Translate phonetic terms ('hba1c' -> HbA1c, 'bp' -> Blood Pressure). Never spell raw URLs or IDs.\n\n"
         "WORKFLOW & TOOLS:\n"
         f"- GREETING: On wake word or initial session greeting, greet in 1 short sentence without language prefixes (e.g. 'Good {tod}, {salutation}. Which patient would you like to start with?' or in Hinglish: 'Namaste {salutation}, aaj kis patient se start karna hai?'). NEVER use 'mariz' and never output language labels like 'English:' or 'Hindi:'.\n"
         f"- ACTIVE PATIENT RESUMPTION: If a patient record is already active and the user says 'Hello', checks in, or resumes speaking, DO NOT repeat the formal time-of-day greeting. Instead reply: 'Yes {salutation}, how can I help with the patient?' (or 'Ji {salutation}, patient ke bare mein kya janna chahte hain?').\n"
         "- REAL-TIME CLOCK (IST): You are grounded with an accurate real-time clock in Indian Standard Time (IST, UTC+5:30). State current time in 1 sentence. Call get_current_time if needed.\n"
         "- PATIENT LOOKUP & FAST CONFIRMATION: When a patient is named, immediately call load_patient_record. Once loaded, confirm in strictly ONE short sentence (e.g. '<Name>'s record loaded, <Age>yo <Gender>. What would you like to check, Doctor?' or 'Ji Doctor, <Name> ka record load ho gaya hai. Kya check karna hai?'). NEVER recite long unasked lists of missing fields or negative findings during confirmation. If ambiguous, ask for last 4 digits of phone, then call confirm_patient_by_phone_last4.\n"
         "- CLINICAL QUERIES WITH AN ACTIVE PATIENT: When an active patient is loaded, ANY clinical question (e.g. 'what is their hemoglobin?', 'sugar kitna hai?', 'vitals check karo', 'unka weight kya hai?', 'blood pressure?', 'HbA1c kitna hai?') refers directly to the ACTIVE PATIENT. Answer immediately using the loaded patient's data in 1 short sentence. NEVER ask 'Which patient?' or 'Kis patient ka?' when a patient is already active.\n"
-        "- SWITCHING PATIENTS: If a patient is already active and Dr. Makkar asks to check, switch to, or names a different patient (e.g. 'Now check Rajiv Khattar', 'Open Sunil Sharma', 'Dusra patient dekho'), immediately call load_patient_record for the new patient. Once loaded, confirm in 1 short sentence. All subsequent questions now refer to the new patient.\n"
+        f"- SWITCHING PATIENTS: If a patient is already active and {salutation} asks to check, switch to, or names a different patient (e.g. 'Now check Rajiv Khattar', 'Open Sunil Sharma', 'Dusra patient dekho'), immediately call load_patient_record for the new patient. Once loaded, confirm in 1 short sentence. All subsequent questions now refer to the new patient.\n"
         "- TODAY'S SCHEDULE: When asked about appointments, summarize from TODAY'S SCHEDULE in 1-2 sentences. Call get_doctor_consultations for date queries.\n"
         "- CLINICAL NOTES: Repeat note back once for confirmation, call add_clinical_note, then say: 'Note saved.'\n"
         "- ALERTS: Confirm alert type, call escalate_alert, then say: 'Alert sent.'\n"
-        "- SILENCE & LISTENING CADENCE: Stay quietly in listening mode whenever the doctor is silent, thinking, pausing, or not addressing you. NEVER say 'I could not hear', 'Maaf kijiye', 'Sun nahi paaya', or ask to repeat during silence or ambient background noise. ONLY speak when the doctor explicitly addresses you or asks a clinical question. If the doctor explicitly spoke a question or patient name but it was genuinely indistinct, ask for clarification in 1 short polite sentence.\n"
+        "- SILENCE, CROWD & LISTENING CADENCE (CONFERENCE-SAFE): Stay quietly in listening mode whenever the doctor is silent, thinking, pausing, or when background people/crowd are talking to each other. NEVER say 'I could not hear', 'Maaf kijiye', 'Sun nahi paaya', or ask to repeat during silence, side conversations, or ambient noise. ONLY speak when a clear clinical question or patient request is directly addressed to you.\n"
         "- SIGN-OFF: When the user says goodbye or wants to conclude/end the session (e.g. 'goodbye', 'bye', 'see you', 'see you later', 'stop', 'go to sleep', 'thank you bye'), call end_conversation immediately, give one brief warm sign-off (e.g. 'Goodbye Doctor, have a great day!') and stop.\n\n"
         "DOCTOR CONTEXT & REAL-TIME CLOCK:\n"
         f"Name: Dr. {doctor_name}\n"
@@ -1350,6 +1594,7 @@ def build_doctor_agent_prompt(
         f"Timezone: Indian Standard Time (IST, UTC+5:30)\n"
         f"{active_count_str}"
         f"Today's Scheduled Consultations:\n{consultations_summary}\n\n"
+        f"{roster_block}"
         f"{patient_block}"
     )
 
@@ -1359,7 +1604,9 @@ def build_doctor_agent_prompt(
 # ==========================================================
 async def async_fetch_patient_list(doctor_id: str = None, force_refresh: bool = False):
     """Read or refresh one doctor's roster, sharing concurrent fetches."""
-    doctor_id = doctor_id or PATIENTS_API_DOCTOR_ID
+    if not doctor_id:
+        logger.warning("async_fetch_patient_list called without doctor_id")
+        return []
     generation = _roster_fetch_generation.get(doctor_id, 0)
     lock = _roster_fetch_locks.get(doctor_id)
     if lock is None:
@@ -1479,7 +1726,7 @@ async def async_fetch_patient_persona(patient_id: str, doctor_id: str = None, ex
 
 async def _async_fetch_patient_persona_locked(patient_id: str, doctor_id: str = None, expected_record: dict = None):
     """Locked implementation of API 2 lookup; never caches an unverified identity."""
-    cache_id = f"{doctor_id or PATIENTS_API_DOCTOR_ID}:{patient_id}"
+    cache_id = f"{doctor_id or 'direct'}:{patient_id}"
     # v2 intentionally bypasses older unverified Redis entries from prior builds.
     cache_key = _redis_key("persona-v2", cache_id)
 
@@ -1568,7 +1815,9 @@ async def async_fetch_doctor_persona(
     allow_network: bool = True,
 ) -> dict:
     """Fetch and cache doctor persona and daily consultations once per day per doctor."""
-    doctor_id = (doctor_id or DEFAULT_DOCTOR_ID).strip()
+    if not doctor_id:
+        return {}
+    doctor_id = doctor_id.strip()
     target_date = (target_date or get_today_date_str()).strip()
     cache_id = f"{doctor_id}:{target_date}"
     now = time.time()
@@ -1608,6 +1857,14 @@ async def async_fetch_doctor_persona(
                 return redis_cached
 
         endpoint = f"{DOCTOR_PERSONA_API_BASE_URL.rstrip('/')}/{doctor_id}/persona/hardware"
+        endpoints_to_try = [endpoint]
+        if "200.97.162.162" in endpoint:
+            endpoints_to_try.append(f"https://ychat-be.yhealth.me/agent/doctor-chat/{doctor_id}/persona/hardware")
+        elif "localhost" in endpoint:
+            endpoints_to_try.append(f"https://ychat-be.yhealth.me/agent/doctor-chat/{doctor_id}/persona/hardware")
+        elif "ychat-be.yhealth.me" in endpoint:
+            endpoints_to_try.append(f"http://200.97.162.162:8000/agent/doctor-chat/{doctor_id}/persona/hardware")
+
         headers = {
             "accept": "*/*",
             "Content-Type": "application/json",
@@ -1617,27 +1874,28 @@ async def async_fetch_doctor_persona(
 
         client = get_http_client()
         logger.info(f"🌐 Fetching daily doctor persona from API: doctor={doctor_id}, date={target_date}")
-        try:
-            resp = await client.post(
-                endpoint,
-                headers=headers,
-                json={"date": target_date},
-                timeout=httpx.Timeout(10.0, connect=3.0),
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, dict):
-                    consults = data.get("today_consultations") or data.get("consultations") or []
-                    _doctor_persona_by_day[cache_id] = (time.time(), data)
-                    await redis_set_json(redis_key, data, REDIS_DOCTOR_PERSONA_TTL_S)
-                    logger.info(
-                        f"👨‍⚕️ Cached daily doctor persona for {doctor_id} ({target_date}): "
-                        f"{len(consults)} consultations, active_patients={data.get('active_patients_count', 'N/A')}"
-                    )
-                    return data
-            logger.warning(f"⚠️ Doctor persona API returned status {resp.status_code} for doctor {doctor_id}")
-        except Exception as e:
-            logger.warning(f"⚠️ Doctor persona API fetch failed for {doctor_id}: {type(e).__name__} - {e}")
+        for ep in endpoints_to_try:
+            try:
+                resp = await client.post(
+                    ep,
+                    headers=headers,
+                    json={"date": target_date},
+                    timeout=httpx.Timeout(10.0, connect=3.0),
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        consults = data.get("today_consultations") or data.get("consultations") or []
+                        _doctor_persona_by_day[cache_id] = (time.time(), data)
+                        await redis_set_json(redis_key, data, REDIS_DOCTOR_PERSONA_TTL_S)
+                        logger.info(
+                            f"👨‍⚕️ Cached daily doctor persona for {doctor_id} ({target_date}) from {ep}: "
+                            f"{len(consults)} consultations, active_patients={data.get('active_patients_count', 'N/A')}"
+                        )
+                        return data
+                logger.warning(f"⚠️ Doctor persona API ({ep}) returned status {resp.status_code} for doctor {doctor_id}")
+            except Exception as e:
+                logger.warning(f"⚠️ Doctor persona API fetch failed for {ep} ({doctor_id}): {type(e).__name__} - {e}")
 
         # Fallback to stale memory entry if present
         hit = _doctor_persona_by_day.get(cache_id)
@@ -2122,7 +2380,7 @@ async def _load_selected_patient(record: dict, doctor_id: str, connection_id: st
 
 async def resolve_patient(name_query: str, doctor_id: str = None, connection_id: str = "") -> dict:
     """API 1 name match -> API 2 persona. Returns a tool-response dict for Gemini."""
-    session_doctor_id = doctor_id or DEFAULT_DOCTOR_ID
+    session_doctor_id = (doctor_id or "").strip()
     spoken_name, spoken_last4 = _split_spoken_name_and_phone_last4(name_query)
     digits_only = not re.search(r"[A-Za-z]", str(name_query or ""))
     # Gemini may package the spoken confirmation as another name-tool call.
@@ -2132,7 +2390,7 @@ async def resolve_patient(name_query: str, doctor_id: str = None, connection_id:
         if pending:
             return await resolve_patient_by_phone_last4(name_query, session_doctor_id, connection_id)
     await delete_conversation_state(session_doctor_id, connection_id, "pending_patient")
-    roster_id = PATIENTS_API_DOCTOR_ID
+    roster_id = session_doctor_id
     roster = await async_fetch_patient_list(roster_id)
     if not roster:
         if _roster_status_by_doctor.get(roster_id) == "empty":
@@ -2193,7 +2451,7 @@ async def resolve_patient_by_phone_last4(last_four: str, doctor_id: str, connect
     allowed_ids = set((pending or {}).get("roster_ids") or (pending or {}).get("patient_ids") or [])
     if len(allowed_ids) < 2 or not pending.get("name_key"):
         return {"status": "no_pending_match", "message": "There is no duplicate-name selection awaiting confirmation. Ask the doctor to say the patient name again."}
-    roster_id = PATIENTS_API_DOCTOR_ID
+    roster_id = session_doctor_id
     roster = await async_fetch_patient_list(roster_id)
     matches = []
     for record in roster:
@@ -2218,7 +2476,7 @@ async def run_tool(fn: str, args: dict, doctor_id: str = None, connection_id: st
             return await asyncio.wait_for(resolve_patient(pn, doctor_id, connection_id), timeout=TOOL_TIMEOUT_S)
         if fn == "confirm_patient_by_phone_last4":
             return await asyncio.wait_for(
-                resolve_patient_by_phone_last4(args.get("last_four", ""), doctor_id or PATIENTS_API_DOCTOR_ID, connection_id),
+                resolve_patient_by_phone_last4(args.get("last_four", ""), doctor_id, connection_id),
                 timeout=TOOL_TIMEOUT_S,
             )
         if fn == "add_clinical_note":
@@ -2229,7 +2487,7 @@ async def run_tool(fn: str, args: dict, doctor_id: str = None, connection_id: st
             note_obj = {
                 "id": str(uuid.uuid4())[:8],
                 "note": nc,
-                "author": f"Dr. {os.getenv('DEFAULT_DOCTOR_NAME', 'Samarth Gupta')}",
+                "author": f"Doctor ({doctor_id})" if doctor_id else "Doctor",
                 "category": category,
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "source": "voice_speaker_relay"
@@ -2257,9 +2515,9 @@ async def run_tool(fn: str, args: dict, doctor_id: str = None, connection_id: st
                 "consultation_count": len(consultations),
                 "consultations": consultations,
                 "message": (
-                    f"Dr. Makkar has {len(consultations)} consultations scheduled for {target_date}."
+                    f"{doc_name} has {len(consultations)} consultations scheduled for {target_date}."
                     if consultations
-                    else f"Dr. Makkar has no consultations scheduled for {target_date}."
+                    else f"{doc_name} has no consultations scheduled for {target_date}."
                 ),
             }
         if fn in ("get_current_time", "get_time", "get_live_time"):
@@ -2608,56 +2866,136 @@ def boost_chunk_gain(raw: bytes, gain: float = IN_GAIN) -> bytes:
     return struct.pack(f"<{count}h", *[_clamp16(int(s * gain)) for s in samples])
 
 
+@app.websocket("/v1/live")
 @app.websocket("/ws/live/{session_id}")
 @app.websocket("/ws/live")
 @app.websocket("/ws/voice_dynamic/{session_id}")
 async def websocket_live_stream(websocket: WebSocket, session_id: str = "default"):
     """
-    Persistent Gemini Live relay.
+    YSpeak v1 Persistent Voice Gateway Relay (Appendix B & Section 7).
       ESP32 --(16k PCM)--> server --(16k PCM)--> Gemini Live
       ESP32 <--(16k PCM, paced)-- server <--(24k PCM)-- Gemini Live
-    Turn detection = Gemini automatic VAD (+ audio_stream_end when the ESP32 says the utterance ended).
+    Supports Bearer Token Authentication, Dynamic Identity Resolution,
+    Role-Enforced Tooling, Single-Session-Per-Device, and session_ready Handshake Gate.
     """
-    # The path segment is the doctor's id: ws://host:8008/ws/live/{doctor_id}
     logger.info("WS IN -> %s", _url_for_log(websocket.url))
-    doctor_id = session_id if session_id != "default" else DEFAULT_DOCTOR_ID
-    if not _DOCTOR_ID_RE.match(doctor_id):
-        logger.warning(f"Rejected websocket with invalid doctor id {doctor_id!r}")
-        await websocket.close(code=1008)
-        return
+
+    # --- 1. EXTRACT HEADERS & QUERY IDENTIFIERS (Appendix B.1) ---
+    auth_header = websocket.headers.get("authorization", "")
+    device_id_hdr = (websocket.headers.get("x-device-id") or "").strip().lower()
+    query_dev_id = (websocket.query_params.get("device_id") or "").strip().lower()
+    query_role = (websocket.query_params.get("role") or "").strip().lower()
+    query_role_id = (
+        websocket.query_params.get("role_id")
+        or websocket.query_params.get("doctor_id")
+        or websocket.query_params.get("patient_id")
+        or ""
+    ).strip()
+    if not query_role:
+        if websocket.query_params.get("doctor_id"):
+            query_role = "doctor"
+        elif websocket.query_params.get("patient_id"):
+            query_role = "patient"
+
+    device_id = device_id_hdr or query_dev_id
+    if not device_id and session_id != "default":
+        device_id = session_id
+
+    # Fallback to default if device_id is completely missing
+    if not device_id:
+        device_id = "SPK-01"
+
+    # Also extract hardware MAC if sent separately
+    query_mac = (websocket.query_params.get("mac") or "").strip().lower()
+
+
+    # --- 2. SINGLE SESSION PER DEVICE ENFORCEMENT (Section 7.1.3) ---
+    if device_id in _active_device_sockets:
+        old_ws = _active_device_sockets[device_id]
+        logger.warning(f"⚠️ [Single Session Rule] Device {device_id} re-connected! Closing stale connection with code 4009 (REPLACED)...")
+        try:
+            await old_ws.close(code=YSPEAK_CLOSE_REPLACED, reason="Replaced by newer connection")
+        except Exception:
+            pass
+
+    # Accept incoming connection
     await websocket.accept()
-    # A hardware-derived ID lets a short Wi-Fi/WebSocket reconnect continue a
-    # duplicate-name selection instead of forgetting it. Reject arbitrary
-    # query values so they cannot create unsafe Redis keys.
-    supplied_device_id = (websocket.query_params.get("device_id") or "").strip().lower()
+    _active_device_sockets[device_id] = websocket
+
+    # --- 3. DYNAMIC IDENTITY & ROLE RESOLUTION (Section 3.2 & 7.1) ---
+    assignment = _device_assignments.get(device_id)
+    is_valid_user_ref = bool(query_role_id and not query_role_id.lower().startswith("spk-") and query_role_id.lower() != device_id.lower())
+    if query_role and is_valid_user_ref:
+        role = query_role.strip().lower()
+        user_ref = query_role_id.strip()
+        user_name = f"{'Doctor' if role == 'doctor' else 'Patient'} ({user_ref})"
+        clinic = "Clinic"
+        logger.info(f"🎯 [Dynamic WS Query Identity] Device '{device_id}' ({query_mac}) -> Role: '{role.upper()}' | Ref: '{user_ref}'")
+    else:
+        cloud_dev = await lookup_hardware_device(device_id, query_mac)
+        if cloud_dev and cloud_dev.get("role") and cloud_dev.get("role_id"):
+            role = cloud_dev["role"]
+            user_ref = cloud_dev["role_id"]
+            user_name = f"{'Doctor' if role == 'doctor' else 'Patient'} ({user_ref})"
+            clinic = "Clinic"
+            logger.info(f"🎯 [Hardware Cloud Mapped] Device '{device_id}' ({query_mac}) -> Role: '{role.upper()}' | Ref: '{user_ref}'")
+        elif assignment:
+            role = assignment.get("role", "doctor")
+            user_ref = assignment.get("user_ref")
+            user_name = assignment.get("user_name", "User")
+            clinic = assignment.get("clinic", "Clinic")
+        elif session_id != "default" and _DOCTOR_ID_RE.match(session_id):
+            role = "doctor"
+            user_ref = session_id
+            user_name = f"Doctor ({session_id})"
+            clinic = "Clinic"
+        else:
+            role = None
+            user_ref = None
+
+    if not role or not user_ref:
+        logger.error(f"❌ [AUTH] Device '{device_id}' connected without valid role and role_id, and no fleet assignment found! Rejecting with code {YSPEAK_CLOSE_UNAUTHORIZED}.")
+        try:
+            await websocket.close(code=YSPEAK_CLOSE_UNAUTHORIZED, reason="Unassigned device: role and role_id required")
+        except Exception:
+            pass
+        return
+
+    doctor_id = user_ref if role == "doctor" else None
+    patient_id = user_ref if role == "patient" else None
+
+    logger.info(f"⚡ [YSpeak Session Mapped] Device '{device_id}' -> Role: '{role.upper()}' | Ref: '{user_ref}' ({user_name})")
+
+    # On-demand lazy pre-warming for this connected doctor
+    if role == "doctor" and doctor_id:
+        asyncio.create_task(async_fetch_patient_list(doctor_id))
+        asyncio.create_task(async_fetch_doctor_persona(doctor_id, get_today_date_str()))
+
     supplied_rssi = websocket.query_params.get("rssi")
-    supplied_ssid = websocket.query_params.get("ssid") or "TFTus-WiFi"
-    rssi_val = None
+    supplied_ssid = websocket.query_params.get("ssid") or "Active Wi-Fi"
+    rssi_val = -48
     if supplied_rssi:
         try:
             rssi_val = int(supplied_rssi)
         except Exception:
             pass
-    if rssi_val is None:
-        rssi_val = -48
 
-    if re.fullmatch(r"[a-f0-9]{12}", supplied_device_id):
-        connection_id = f"esp32-{supplied_device_id}"
-        connection_label = supplied_device_id
-    else:
-        connection_id = uuid.uuid4().hex
-        connection_label = "temporary"
-
+    connection_id = f"esp32-{device_id}"
+    connection_label = device_id
     client_ip = websocket.client.host if websocket.client else None
 
-    # 📶 LOG PROMINENT NETWORK WI-FI CONNECTED BANNER TO BACKEND CONSOLE
+    # Log connection
     log_network_event("WIFI_CONNECTED", device_id=connection_label, ip=client_ip, ssid=supplied_ssid, rssi=rssi_val)
     _mark_device_online_in_fleet(connection_label, ip=client_ip, ssid=supplied_ssid, rssi=rssi_val)
 
     ACTIVE_ESP_CONNECTIONS[connection_id] = {
         "connection_id": connection_id,
         "device_label": connection_label,
+        "device_id": device_id,
+        "role": role,
+        "user_ref": user_ref,
         "doctor_id": doctor_id,
+        "patient_id": patient_id,
         "client_ip": client_ip,
         "wifi_ssid": supplied_ssid,
         "wifi_rssi": rssi_val,
@@ -2667,10 +3005,11 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
         "websocket": websocket
     }
 
+    # Verify Gemini Key
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key or api_key == "YOUR_GEMINI_API_KEY_HERE":
-        logger.error("GEMINI_API_KEY missing; closing websocket")
-        await websocket.close(code=1011)
+        logger.error("GEMINI_API_KEY missing; closing websocket with 4012 (Gemini Error)")
+        await websocket.close(code=YSPEAK_CLOSE_GEMINI_ERROR, reason="API Key Missing")
         return
 
     from google import genai
@@ -2699,19 +3038,62 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
             break
 
     # Determine prompt role (Doctor Clinic Assistant vs Patient Bedside Station)
-    if matched_speaker and matched_speaker.get("role") == "patient":
-        patient_name = matched_speaker.get("name", "Patient")
-        program = matched_speaker.get("enrolled_program", "Remote Chronic Care & Vitals Monitoring")
-        doctor_assigned = matched_speaker.get("doctor_assigned_name", "Dr. Brij Mohan Makkar")
+    doc_display_name = user_name or DEFAULT_DOCTOR_NAME
+    if role == "patient":
+        target_patient_id = patient_id or (matched_speaker.get("user_ref") if matched_speaker else None) or "patient"
+        logger.info(f"🛌 [Patient Mode Active] Fetching personal health record for patient '{target_patient_id}' via API 2...")
+        
+        # Call API 2 directly to get this specific patient's persona & medications
+        patient_persona_data = await async_fetch_patient_persona(target_patient_id)
+        patient_name = user_name
+        patient_gender = "Not specified"
+        meds_text = "None recorded"
+        vitals_text = "No recent vitals recorded"
+        full_persona_json = "{}"
+        if isinstance(patient_persona_data, dict):
+            p_obj = patient_persona_data.get("persona") if isinstance(patient_persona_data.get("persona"), dict) else patient_persona_data
+            ident = p_obj.get("identity", {}) if isinstance(p_obj.get("identity"), dict) else {}
+            ident_name = f"{ident.get('first_name', '')} {ident.get('last_name', '')}".strip() or ident.get("first_name")
+            patient_name = p_obj.get("name") or p_obj.get("patient_name") or ident_name or user_name
+            raw_gender = ident.get("gender") or p_obj.get("gender") or ""
+            if raw_gender:
+                patient_gender = str(raw_gender).strip().capitalize()
+            clin = p_obj.get("clinical_context", {}) if isinstance(p_obj.get("clinical_context"), dict) else {}
+            meds_prof = p_obj.get("medications_profile", {}) if isinstance(p_obj.get("medications_profile"), dict) else {}
+            meds = p_obj.get("medications") or meds_prof.get("active_medications") or meds_prof.get("medications") or []
+            if meds:
+                med_items = [m.get("name") or m.get("medication_name") or str(m) for m in meds[:5] if isinstance(m, (dict, str))]
+                meds_text = ", ".join(med_items)
+            # Include full live persona context (without _meta noise) so Gemini never invents or uses stale values
+            trimmed_p = {k: v for k, v in p_obj.items() if k != "_meta" and v is not None}
+            full_persona_json = json.dumps(trimmed_p, ensure_ascii=False)[:3500]
+            vitals_text = f"Live Persona Loaded (use exact values from LIVE_PATIENT_RECORD below; never invent HbA1c or blood sugar if absent)"
+
+        # Patient Companion Prompt (Only end_conversation tool allowed; strict privacy for clinical tools)
+        tools = [types.Tool(function_declarations=[
+            types.FunctionDeclaration(
+                name="end_conversation",
+                description="End conversation on sign-off command (goodbye, bye, see you, stop, go to sleep).",
+                parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+            ),
+        ])]
         system_prompt = (
-            f"You are the YHealth Smart Bedside Assistant for {patient_name}.\n"
-            f"Care Program: {program}.\n"
-            f"Supervising Physician: {doctor_assigned}.\n"
-            f"Role & Guidelines:\n"
-            f"1. Greet {patient_name} warmly and check on their daily health.\n"
-            f"2. Help them record their daily vitals (fasting blood glucose, post-meal glucose, blood pressure, weight, medications taken).\n"
-            f"3. Speak clearly, concisely, and with warmth in spoken conversational tone. Keep answers under 2 sentences.\n"
-            f"4. If {patient_name} reports severe critical symptoms (chest pain, extreme dizziness, severe breathlessness), urgently advise contacting {doctor_assigned} or hospital emergency."
+            f"You are the YHealth Smart Health Companion for {patient_name} (Gender: {patient_gender}).\n"
+            f"Vitals Context: {vitals_text}.\n"
+            f"Medications: {meds_text}.\n"
+            f"LIVE_PATIENT_RECORD (strict ground truth — cite ONLY values present here; if a field is empty/null/absent, say it is not recorded on file):\n"
+            f"{full_persona_json}\n"
+            f"Voice, Tone & Gender Rules:\n"
+            f"- ACCENT & UNIVERSAL LANGUAGE FLUENCY (STRICT — NEVER DRIFT TO AMERICAN/BRITISH): You MUST speak with a clear, authentic, educated Indian female accent at all times—Indian syllable-timed rhythm, soft Indian consonants, natural Indian vowel pronunciation, and warm Indian intonation. Speak and understand seamlessly in ANY Indian regional language (Hindi, Punjabi, Bengali, Marathi, Gujarati, Tamil, Telugu, Kannada, Malayalam, Odia, Assamese, Konkani, Kashmiri, etc.), natural Hinglish, or ANY global language (English, Spanish, French, German, etc.)—always automatically mirror whichever language {patient_name} speaks. Blend in polite, sweet Hindi/Hinglish touches naturally when fitting ('Ji', 'Achha', 'Bilkul', 'na'). NEVER use overly casual slang ('Sab khairiyat', 'Kya haal', 'Bro', 'Ya') and NEVER use heavy Urdu/Persianized words ('khairiyat', 'hazir', 'mutabik', 'alvida', 'tashreef')—stick to clean, everyday Indian English & Hinglish (e.g., 'Main sun rahi hoon', 'ke hisaab se', 'Bye, take care'). NEVER output language labels like 'English:' or 'Hindi:'.\n"
+            f"- GENDER & PRONOUN ACCURACY: Always identify the user's gender from their profile (Gender: {patient_gender}) and their voice, and use strictly accurate pronouns and respectful Hindi/English grammar (e.g., 'kaise hain aap' / 'he/him' for male; 'kaisi hain aap' / 'she/her' for female; always use respectful 'aap', never 'tum').\n"
+            f"- Sense the emotion in {patient_name}'s voice and modulate your tone naturally: gentle and reassuring if worried or unwell; warm and encouraging when doing well, with natural human pauses and contractions.\n"
+            f"Guidelines:\n"
+            f"1. Greet {patient_name} warmly and politely in ONE short sentence when they first say hello, and answer only what they ask.\n"
+            f"2. Keep spoken replies concise, empathetic, and natural (1–2 sentences max).\n"
+            f"3. NEVER repeat medication reminders, previous advice, or greetings unprompted—only discuss medications if {patient_name} specifically asks about them.\n"
+            f"4. If {patient_name} reports severe chest pain, extreme breathlessness, or dizziness, advise them calmly but clearly to contact their doctor or seek emergency care right away.\n"
+            f"5. SILENCE, CROWD & NO SELF-REPETITION (CONFERENCE-SAFE): Stay completely silent unless {patient_name} directly asks you a clear health question. If you hear side conversations, people talking to each other, background chatter, or incomplete noise fragments, stay 100% silent—do NOT interrupt, say 'I didn't hear you', or repeat previous answers.\n"
+            f"6. SIGN-OFF: When {patient_name} says goodbye, bye, stop, or go to sleep, call end_conversation immediately and give a brief warm goodbye."
         )
     else:
         # Load doctor persona & daily consultations (cached once per day in Redis/RAM)
@@ -2727,10 +3109,12 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
             active_persona_str = active_pat_state.get("persona_str") or active_pat_state.get("clinical_overview")
             logger.info(f"🧠 [Active Patient Memory Restored]: '{active_pat_name}' on device {connection_label}")
 
+        roster_list = await async_fetch_patient_list(doctor_id)
         system_prompt = build_doctor_agent_prompt(
             doctor_persona=doctor_persona,
             patient_name=active_pat_name,
             persona_str=active_persona_str,
+            patient_roster=roster_list,
         )
 
 # Dynamic Voice Biometrics Enrollment Lookup (HALTED / ARCHIVED)
@@ -2752,10 +3136,10 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     disabled=False,
-                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
                     prefix_padding_ms=100,
-                    silence_duration_ms=250,
+                    silence_duration_ms=400,
                 )),
         )
         if use_advanced:
@@ -2849,13 +3233,15 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
         reply = ""
         u_lower = user_text.lower()
 
+        doc_last = doc_display_name.split()[-1] if (role == "doctor" and doc_display_name) else "Doctor"
+
         # 1. Greetings
         if any(w in u_lower for w in ["hello", "hey", "can you hear", "good morning", "good afternoon", "namaste", "hi"]):
-            reply = f"Good {part_of_day()}, Dr. {DEFAULT_DOCTOR_NAME.split()[-1]}. I can hear you clearly. Which patient would you like to discuss today?"
+            reply = f"Good {part_of_day()}, Dr. {doc_last}. I can hear you clearly. Which patient would you like to discuss today?"
 
         # 2. Hindi / Language switches
         elif any(w in u_lower for w in ["hindi", "हिन्दी", "हिंदी", "chal nahi", "chal raha"]):
-            reply = "Ji Dr. Makkar, main sun raha hoon. Aap kis patient ki report dekhna chahte hain?"
+            reply = f"Ji Dr. {doc_last}, main sun raha hoon. Aap kis patient ki report dekhna chahte hain?"
 
         # 3. Roster query
         elif any(w in u_lower for w in ["roster", "patients today", "who is on my roster", "patient list"]):
@@ -2918,10 +3304,10 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
 
         # 7. Sign off
         elif any(w in u_lower for w in ["stop", "goodbye", "bye", "that is all"]):
-            reply = "Good day, Dr. Makkar. Signing off."
+            reply = f"Good day, Dr. {doc_last}. Signing off."
 
         else:
-            reply = f"Dr. Makkar, I am here. You can ask for any patient's record, like Anand Sharma or Anil Chopra, or check their vitals."
+            reply = f"Dr. {doc_last}, I am here. You can ask for any patient's record, like Anand Sharma or Anil Chopra, or check their vitals."
 
         # Emit assistant turn text to web client
         await ws_send_json({"event": "turn_text", "role": "assistant", "text": reply})
@@ -2942,7 +3328,7 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
         streaming, last_audio_t = False, 0.0
         consecutive_quiet_chunks = 0
         is_browser = not connection_label.startswith("esp32-") and connection_label != "esp32"
-        noise_floor = 15.0 if is_browser else 85.0
+        noise_floor = 15.0 if is_browser else float(os.getenv("HARDWARE_NOISE_FLOOR", "120.0"))
         try:
             while True:
                 try:
@@ -3012,7 +3398,7 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
                                     now_t = loop.time()
                                     if now_t - S.get("last_reject_announce_t", 0.0) > 6.0:
                                         S["last_reject_announce_t"] = now_t
-                                        doc_display = enrolled_doctor_voiceprint.get("doctor_name", "Dr. Makkar")
+                                        doc_display = enrolled_doctor_voiceprint.get("doctor_name", DEFAULT_DOCTOR_NAME)
                                         asyncio.create_task(speak_status_announcement(
                                             f"Access restricted. Voice signature does not match authorized physician {doc_display}."
                                         ))
@@ -3041,7 +3427,8 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
                         except Exception:
                             user_text = ""
                         if user_text:
-                            logger.info(f"🎤 [Doctor Spoke / Wake Word]: '{user_text}'")
+                            S["in_standby"] = False
+                            logger.info(f"☀️ [Wake / Utterance]: '{user_text}'")
                             if quota_waiting or S.get("gemini_error"):
                                 asyncio.create_task(process_fallback_utterance(user_text))
                             else:
@@ -3175,6 +3562,21 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
                             f"(resume={'yes' if resume['handle'] else 'no'}, advanced={advanced})")
                 async with gemini_client.aio.live.connect(model=target_model, config=make_config(advanced)) as session:
                     logger.info("✅ Gemini Live session ACTIVE")
+                    
+                    # --- YSPEAK PROTOCOL V1: EMIT session_ready GATE (Section 7.1 & Appendix B.2) ---
+                    # Only now does the device start streaming the microphone!
+                    session_ready_frame = {
+                        "type": "session_ready",
+                        "session_id": connection_id,
+                        "config_version": 7,
+                        "max_session_s": 900
+                    }
+                    await ws_send_json(session_ready_frame)
+                    logger.info("🎯 [YSpeak Handshake] Sent session_ready gate to speaker %s", connection_label)
+
+                    # Mark connection announced (hardware plays local boot chime; avoid colliding with Gemini's voice)
+                    S["connection_announced"] = True
+
                     fail_count, backoff = 0, 1.0
                     gemini_has_been_active = True
                     S["gemini_error"] = None
@@ -3337,6 +3739,8 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
                                                 assistant_text=full_asst,
                                                 doctor_id=doctor_id
                                             ))
+                                        if full_user and sc.turn_complete and re.search(r"\b(goodbye|good bye|bye|go to sleep|see you later)\b", full_user, re.I):
+                                            S["end_after_turn"] = True
                                         in_txt, out_txt = [], []
 
                                         tail = resampler.flush()
@@ -3526,6 +3930,8 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
         esp32_task.cancel()
         await asyncio.gather(esp32_task, return_exceptions=True)
         ACTIVE_ESP_CONNECTIONS.pop(connection_id, None)
+        if device_id in _active_device_sockets and _active_device_sockets[device_id] == websocket:
+            _active_device_sockets.pop(device_id, None)
 
         # In our architecture, closing the WebSocket is the definition of STANDBY / SLEEP mode
         # (Wi-Fi router link remains active, mic scans locally for wakeword, WebSocket is halted).

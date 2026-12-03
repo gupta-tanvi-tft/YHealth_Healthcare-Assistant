@@ -10,7 +10,10 @@ In the YHealth Smart Speaker healthcare ecosystem, every speaker in clinical and
 2. **STANDBY** (Listening for Wake-Word locally / WebSocket paused / Zero AI Token Consumption)
 3. **OFFLINE** (Disconnected from Wi-Fi / Powered down / Network interface unreachable)
 
-This document provides a step-by-step, comprehensive guide detailing the **exact technical implementation**, state machine transitions, networking events, database schemas, and API status codes that govern how these modes operate without flapping, latency spikes, or desynchronization.
+> 💡 **In Plain Words:**
+> * 🟢 **ONLINE** is when the speaker is actively talking to the doctor and Gemini AI.
+> * 🟡 **STANDBY** is like sleep mode on your phone. Wi-Fi stays connected, but AI streaming is paused so it uses **zero AI tokens** until the doctor says *"Hello Assistant"*.
+> * 🔴 **OFFLINE** means the speaker is unplugged or Wi-Fi is lost. The dashboard marks it red so clinic IT staff can fix it.
 
 ---
 
@@ -64,7 +67,7 @@ stateDiagram-v2
 
 ## 4. Step-by-Step Implementation Details
 
-### Step 1: ESP32 Hardware Firmware (`main/main.c`)
+### Step 1: ESP32 Hardware Firmware (`hardware/main/main.c`)
 
 The ESP32-S3 firmware manages hardware state transitions between full streaming and local low-power standby:
 
@@ -86,7 +89,7 @@ The ESP32-S3 firmware manages hardware state transitions between full streaming 
 
 ---
 
-### Step 2: Edge Voice Backend (`backend/server.py`)
+### Step 2: Edge Voice Backend (`speaker-backend/server.py`)
 
 The voice backend acts as the bridge between hardware streaming and cloud AI:
 

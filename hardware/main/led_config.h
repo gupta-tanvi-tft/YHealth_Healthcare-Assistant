@@ -55,10 +55,11 @@
 #define HEX_G(c) ((uint8_t)(((uint32_t)(c) >>  8) & 0xFF))
 #define HEX_B(c) ((uint8_t)(((uint32_t)(c)      ) & 0xFF))
 
+// Hardware LED strip uses GRB byte order: swap R and G when sending to driver
 static inline void rgb_led_set_all_hex(uint32_t hex) {
-    rgb_led_set_all(HEX_R(hex), HEX_G(hex), HEX_B(hex));
+    rgb_led_set_all(HEX_G(hex), HEX_R(hex), HEX_B(hex));
 }
 
 static inline void rgb_led_set_pixel_hex(uint32_t index, uint32_t hex) {
-    rgb_led_set_pixel(index, HEX_R(hex), HEX_G(hex), HEX_B(hex));
+    rgb_led_set_pixel(index, HEX_G(hex), HEX_R(hex), HEX_B(hex));
 }

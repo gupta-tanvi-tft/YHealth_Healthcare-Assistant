@@ -172,9 +172,10 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
         return false;
     }
 
-    // 2. Transient rejection (sharp clicks/knocks have crest factor > 5.5 and very high peak)
+    // 2. Transient rejection (sharp clicks/taps/knocks have high crest factor)
     float crest_factor = (raw_rms > 10.0f) ? (max_peak / raw_rms) : 0.0f;
-    if (crest_factor > 5.5f && raw_rms > 400.0f) {
+    if (crest_factor > 4.2f && raw_rms > 60.0f) {
+        wakeword_reset();
         return false;
     }
 
@@ -220,9 +221,9 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
     // DETECTOR A: "LIRA" ("LEE" -> "RAH")
     // -------------------------------------------------------------
     // Stage 1: "LEE" (/liː/) -> High formant dominance (~2600Hz) with voiced low ZCR
-    if ((det_high >= 12.0f || snr_high >= 1.5f) && 
-        energy_high > 1.20f * energy_low && 
-        raw_rms >= 20.0f && zcr < 80) {
+    if ((det_high >= 18.0f && snr_high >= 2.0f) && 
+        energy_high > 1.35f * energy_low && 
+        raw_rms >= 40.0f && zcr < 75) {
         s_lira.s1_confirmed = true;
         s_lira.last_s1_ms = now;
     }
@@ -230,10 +231,10 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
     // Stage 2: "RAH" (/rɑː/) -> Low formant dominance (~700Hz) with voiced low ZCR
     if (s_lira.s1_confirmed) {
         int64_t delta = now - s_lira.last_s1_ms;
-        if (delta >= 70 && delta <= 900) {
-            if ((det_low >= 12.0f || snr_low >= 1.5f) && 
-                energy_low > 1.20f * energy_high && 
-                zcr < 80) {
+        if (delta >= 90 && delta <= 800) {
+            if ((det_low >= 18.0f && snr_low >= 2.0f) && 
+                energy_low > 1.35f * energy_high && 
+                raw_rms >= 35.0f && zcr < 75) {
                 out_result->detected = true;
                 out_result->confidence = 0.96f;
                 out_result->keyword = "LIRA";
@@ -241,7 +242,7 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
                 ESP_LOGI(TAG, "🎯 Wakeword confirmed: 'LIRA' (delta=%lld ms, rms=%.1f, zcr=%u)", delta, raw_rms, (unsigned)zcr);
                 return true;
             }
-        } else if (delta > 900) {
+        } else if (delta > 800) {
             s_lira.s1_confirmed = false;
         }
     }
@@ -250,9 +251,9 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
     // DETECTOR B: "HELLO ASSISTANT" ("HELLO" / "HEY" -> "ASSISTANT")
     // -------------------------------------------------------------
     // Stage 1: "HELLO" / "HEY" -> Mid/Low vowel formant concentration (voiced, low ZCR)
-    if (((det_mid + det_low) >= 15.0f || (snr_mid + snr_low) >= 2.2f) && 
-        (energy_mid + energy_low) > 1.15f * energy_sib && 
-        raw_rms >= 22.0f && zcr < 70) {
+    if (((det_mid + det_low) >= 20.0f && (snr_mid + snr_low) >= 2.8f) && 
+        (energy_mid + energy_low) > 1.25f * energy_sib && 
+        raw_rms >= 30.0f && zcr < 65) {
         s_ha.hello_confirmed = true;
         s_ha.last_hello_ms = now;
     }
@@ -260,8 +261,8 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
     // Stage 2: "ASSISTANT" -> Sibilant /s/ fricative burst (5500Hz energy spike or high ZCR)
     if (s_ha.hello_confirmed) {
         int64_t delta_ha = now - s_ha.last_hello_ms;
-        if (delta_ha >= 90 && delta_ha <= 1250) {
-            bool sibilant_burst = (det_sib >= 12.0f && energy_sib > 1.10f * energy_low) || (zcr >= 80 && raw_rms >= 22.0f);
+        if (delta_ha >= 90 && delta_ha <= 1200) {
+            bool sibilant_burst = (det_sib >= 15.0f && energy_sib > 1.20f * energy_low && raw_rms >= 25.0f) || (zcr >= 85 && raw_rms >= 28.0f);
             if (sibilant_burst) {
                 out_result->detected = true;
                 out_result->confidence = 0.96f;

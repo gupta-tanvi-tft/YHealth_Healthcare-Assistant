@@ -497,6 +497,8 @@ export default function App() {
   const [usbPassword, setUsbPassword] = useState('')
   const [usbServerHost, setUsbServerHost] = useState('speakermonitoring.yhealth.me')
   const [usbServerPort, setUsbServerPort] = useState('443')
+  const [usbRole, setUsbRole] = useState('doctor')
+  const [usbRoleId, setUsbRoleId] = useState('')
   const [isFlashingUsb, setIsFlashingUsb] = useState(false)
   const [usbFlashStatus, setUsbFlashStatus] = useState('')
 
@@ -1762,6 +1764,8 @@ export default function App() {
     setUsbPassword('')
     setUsbServerHost('speakermonitoring.yhealth.me')
     setUsbServerPort('443')
+    setUsbRole(speaker.role || speaker.firmware_role || 'doctor')
+    setUsbRoleId(speaker.doctor_id || speaker.user_ref || speaker.patient_id || '')
     setUsbFlashStatus('')
     setIsFlashingUsb(false)
   }
@@ -1821,7 +1825,9 @@ export default function App() {
       const encoder = new TextEncoder()
       const targetHost = (usbServerHost || 'speakermonitoring.yhealth.me').trim()
       const targetPort = (usbServerPort || '443').trim()
-      const provisionCommand = `PROVISION:${usbSsid.trim()}:${usbPassword}:${targetHost}:${targetPort}\n`
+      const targetRole = (usbRole || 'doctor').trim()
+      const targetRoleId = (usbRoleId || '').trim()
+      const provisionCommand = `PROVISION:${usbSsid.trim()}:${usbPassword}:${targetHost}:${targetPort}:${targetRole}:${targetRoleId}\n`
       const legacyCommand = `SET_WIFI:${usbSsid.trim()}:${usbPassword}\n`
 
       // Transmit with retry mechanism (up to 4 attempts) to ensure reliability across resets
@@ -4945,6 +4951,36 @@ export default function App() {
                   onChange={e => setUsbPassword(e.target.value)}
                   style={{ width: '100%', padding: '9px 12px', background: 'var(--input)', border: '1px solid var(--line)', borderRadius: '6px', color: 'var(--text-pure)' }}
                 />
+              </div>
+
+              {/* Dynamic Role & Role ID Selection */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--golden-yellow)', display: 'block', marginBottom: '5px', fontWeight: 700 }}>
+                    ASSIGNED ROLE
+                  </label>
+                  <select
+                    value={usbRole}
+                    onChange={e => setUsbRole(e.target.value)}
+                    style={{ width: '100%', padding: '9px 12px', background: 'var(--input)', border: '1px solid var(--line)', borderRadius: '6px', color: 'var(--text-pure)', fontSize: '12px' }}
+                  >
+                    <option value="doctor">👨‍⚕️ Doctor (HCP Co-Pilot)</option>
+                    <option value="patient">🛌 Patient (Bedside Companion)</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: '11px', color: 'var(--golden-yellow)', display: 'block', marginBottom: '5px', fontWeight: 700 }}>
+                    ROLE ID (Doctor / Patient ID)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={usbRoleId}
+                    onChange={e => setUsbRoleId(e.target.value)}
+                    placeholder={usbRole === 'doctor' ? 'e.g. DOC-404' : 'e.g. PAT-101'}
+                    style={{ width: '100%', padding: '9px 12px', background: 'var(--input)', border: '1px solid var(--line)', borderRadius: '6px', color: 'var(--text-pure)', fontSize: '12px' }}
+                  />
+                </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '3fr 1fr', gap: '10px' }}>

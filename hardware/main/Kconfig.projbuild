@@ -43,11 +43,5 @@ menu "Gemini Assistant Configuration"
             Enable for a hosted TLS endpoint on port 443. Leave disabled for
             a local FastAPI/Uvicorn backend on the LAN.
 
-    config ASSISTANT_DOCTOR_ID
-        string "Doctor ID used in the WebSocket path"
-        default "YOUR_DOCTOR_ID"
-        help
-            Configure this to the doctor ID assigned by your backend.
-
 endmenu
 

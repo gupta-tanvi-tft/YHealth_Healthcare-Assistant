@@ -3,7 +3,7 @@ title YHealth Full System Launcher
 color 0b
 
 echo =====================================================================
-echo           STARTING YHEALTH ASSISTANT & FLEET ECOSYSTEM
+echo           STARTING YHEALTH ASSISTANT AND FLEET ECOSYSTEM
 echo =====================================================================
 echo.
 

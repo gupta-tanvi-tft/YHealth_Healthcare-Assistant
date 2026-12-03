@@ -24,6 +24,22 @@ static bool s_is_active = false;
 static esp_netif_t *s_ap_netif = NULL;
 static char s_ap_ssid[33] = {0};
 
+static char s_portal_device_id[32] = "SPK-000001";
+static char s_portal_mac_address[24] = "00:00:00:00:00:00";
+static bool s_portal_is_new_device = false;
+
+void captive_portal_set_identity(const char *device_id, const char *mac_address, bool is_new_device) {
+  if (device_id && strlen(device_id) > 0) {
+    strncpy(s_portal_device_id, device_id, sizeof(s_portal_device_id) - 1);
+  }
+  if (mac_address && strlen(mac_address) > 0) {
+    strncpy(s_portal_mac_address, mac_address, sizeof(s_portal_mac_address) - 1);
+  }
+  s_portal_is_new_device = is_new_device;
+  ESP_LOGI(TAG, "🆔 Captive Portal Identity configured: ID='%s' MAC='%s' IsNew=%d",
+           s_portal_device_id, s_portal_mac_address, (int)s_portal_is_new_device);
+}
+
 // DNS Header format (RFC 1035)
 typedef struct __attribute__((packed)) {
   uint16_t id;
@@ -81,7 +97,6 @@ static void dns_server_task(void *pvParameters) {
   char rx_buffer[256];
   char tx_buffer[300];
   struct sockaddr_in server_addr, client_addr;
-  socklen_t client_addr_len = sizeof(client_addr);
 
   int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
   if (sock < 0) {
@@ -107,39 +122,68 @@ static void dns_server_task(void *pvParameters) {
   ESP_LOGI(TAG, "🌐 DNS Server active on UDP port 53 (RFC 1035 Captive Hijack -> 192.168.4.1)");
 
   while (s_is_active) {
+    socklen_t client_addr_len = sizeof(client_addr);
     int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer), 0,
                        (struct sockaddr *)&client_addr, &client_addr_len);
     if (len < 12)
       continue; // Minimum valid DNS header size
 
-    // Duplicate question into answer buffer
-    memcpy(tx_buffer, rx_buffer, len);
+    // Walk question section safely to find its exact end, stripping trailing EDNS0 OPT records
+    int q_offset = 12;
+    bool valid_qname = false;
+    while (q_offset < len) {
+      uint8_t label_len = (uint8_t)rx_buffer[q_offset];
+      if (label_len == 0) {
+        q_offset++; // Skip terminating 0x00 byte
+        valid_qname = true;
+        break;
+      }
+      if (label_len >= 192) { // Compression pointer (2 bytes)
+        q_offset += 2;
+        valid_qname = true;
+        break;
+      }
+      q_offset += label_len + 1;
+    }
+
+    if (!valid_qname || q_offset + 4 > len)
+      continue; // Malformed packet
+
+    uint16_t qtype = ((uint8_t)rx_buffer[q_offset] << 8) | (uint8_t)rx_buffer[q_offset + 1];
+    q_offset += 4; // Skip QTYPE (2 bytes) + QCLASS (2 bytes)
+
+    // Copy Question section only (discards client OPT/EDNS0 records to avoid malformed replies)
+    memcpy(tx_buffer, rx_buffer, q_offset);
     dns_header_t *hdr = (dns_header_t *)tx_buffer;
 
-    // Response flags: Standard query response, Authoritative, Recursion Available, No Error
+    // Response flags: Standard response (QR=1), Authoritative (AA=1), Recursion Available (RA=1), No Error (RCODE=0)
     hdr->flags = htons(0x8180);
-    hdr->an_count = hdr->qd_count;
+    hdr->qd_count = htons(1);
     hdr->ns_count = 0;
     hdr->ar_count = 0;
 
-    int tx_len = len;
+    int tx_len = q_offset;
 
-    // A-Record response pointing to 192.168.4.1 (ESP32 AP gateway)
-    const uint8_t a_record[] = {
-        0xc0, 0x0c,             // Name pointer: byte offset 12 (first question)
-        0x00, 0x01,             // Type: A (IPv4)
-        0x00, 0x01,             // Class: IN
-        0x00, 0x00, 0x00, 0x3c, // TTL: 60 seconds
-        0x00, 0x04,             // Data length: 4 bytes
-        192,  168,  4,    1     // RDATA: 192.168.4.1
-    };
-
-    if (tx_len + sizeof(a_record) <= sizeof(tx_buffer)) {
+    if (qtype == 28) {
+      // IPv6 AAAA query: Return NOERROR with 0 answers so phone falls back to IPv4 in 0ms
+      hdr->an_count = 0;
+    } else {
+      // IPv4 A query (or any other): Return A-record pointing to 192.168.4.1
+      hdr->an_count = htons(1);
+      const uint8_t a_record[] = {
+          0xc0, 0x0c,             // Compressed pointer to QNAME at byte 12
+          0x00, 0x01,             // Type: A (IPv4)
+          0x00, 0x01,             // Class: IN
+          0x00, 0x00, 0x00, 0x0a, // TTL: 10 seconds (prevents stale client cache)
+          0x00, 0x04,             // Data length: 4 bytes
+          192,  168,  4,    1     // RDATA: 192.168.4.1
+      };
       memcpy(tx_buffer + tx_len, a_record, sizeof(a_record));
       tx_len += sizeof(a_record);
-      sendto(sock, tx_buffer, tx_len, 0, (struct sockaddr *)&client_addr,
-             client_addr_len);
     }
+
+    sendto(sock, tx_buffer, tx_len, 0, (struct sockaddr *)&client_addr, client_addr_len);
+    ESP_LOGI(TAG, "🔍 DNS Hijack: Query type=%d answered -> 192.168.4.1", qtype);
   }
 
   close(sock);
@@ -147,22 +191,25 @@ static void dns_server_task(void *pvParameters) {
 }
 
 // ============================================================================
-// 3. CAPTIVE PORTAL HTML PAGE (Mobile-Optimized & Healthcare Styled)
+// 3. CAPTIVE PORTAL HTML TEMPLATES (No Role / Role ID fields, Dynamic Identity)
 // ============================================================================
-static const char CAPTIVE_HTML_PAGE[] =
+static const char CAPTIVE_HTML_TOP[] =
     "<!DOCTYPE html><html lang='en'><head>"
     "<meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
     "<title>YHealth Speaker Setup</title>"
     "<style>"
-    ":root{--bg:#07111e;--card:#0f1d2e;--accent:#10b981;--text:#f8fafc;--muted:#94a3b8;--border:#1e293b;--warn:#f59e0b;}"
+    ":root{--bg:#07111e;--card:#0f1d2e;--accent:#10b981;--text:#f8fafc;--muted:#94a3b8;--border:#1e293b;--warn:#f59e0b;--sky:#38bdf8;}"
     "*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;}"
     "body{background:var(--bg);color:var(--text);padding:18px;min-height:100vh;display:flex;flex-direction:column;align-items:center;}"
     ".wrap{max-width:440px;width:100%;margin-top:10px;}"
-    ".hdr{text-align:center;margin-bottom:20px;}"
-    ".logo{display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;background:rgba(16,185,129,0.15);border:1px solid var(--accent);border-radius:12px;margin-bottom:12px;color:var(--accent);font-size:24px;}"
+    ".hdr{text-align:center;margin-bottom:18px;}"
+    ".logo{display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;background:rgba(16,185,129,0.15);border:1px solid var(--accent);border-radius:12px;margin-bottom:10px;color:var(--accent);font-size:24px;}"
     "h1{font-size:20px;font-weight:800;color:var(--text);letter-spacing:-0.02em;}"
-    ".sub{font-size:13px;color:var(--muted);margin-top:4px;}"
-    ".badge{display:inline-block;background:#1e293b;color:#38bdf8;padding:4px 10px;border-radius:20px;font-size:11px;font-weight:700;margin-top:8px;font-family:monospace;letter-spacing:0.04em;border:1px solid #334155;}"
+    ".sub{font-size:13px;color:var(--muted);margin-top:3px;}"
+    ".badge-row{display:flex;justify-content:center;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;}"
+    ".badge-id{background:#064e3b;color:#34d399;border:1px solid #059669;padding:4px 12px;border-radius:20px;font-size:12px;font-weight:800;font-family:monospace;letter-spacing:0.05em;}"
+    ".badge-mac{background:#1e293b;color:#94a3b8;border:1px solid #334155;padding:4px 12px;border-radius:20px;font-size:12px;font-weight:600;font-family:monospace;}"
+    ".status-pill{display:block;margin-top:7px;font-size:11px;font-weight:700;letter-spacing:0.02em;}"
     ".card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:22px;box-shadow:0 10px 30px rgba(0,0,0,0.5);}"
     "label{display:block;font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.05em;}"
     ".field{margin-bottom:18px;position:relative;}"
@@ -181,9 +228,9 @@ static const char CAPTIVE_HTML_PAGE[] =
     "<div class='hdr'>"
     "<div class='logo'>🎙️</div>"
     "<h1>YHealth Smart Speaker</h1>"
-    "<div class='sub'>Instant Wi-Fi & Cloud Provisioning</div>"
-    "<div class='badge' id='dev-id'>SPK-0000002</div>"
-    "</div>"
+    "<div class='sub'>Instant Wi-Fi Provisioning</div>";
+
+static const char CAPTIVE_HTML_BOTTOM[] =
     "<div class='card'>"
     "<form action='/save' method='POST' id='setup-form'>"
     "<div class='field'>"
@@ -204,7 +251,7 @@ static const char CAPTIVE_HTML_PAGE[] =
     "<div class='adv-box' id='adv-box'>"
     "<div class='field'>"
     "<label for='host'>Cloud Relay Server</label>"
-    "<input type='text' id='host' name='host' value='speakermonitoring.yhealth.me'>"
+    "<input type='text' id='host' name='host' value='speaker.yhealth.me'>"
     "</div>"
     "<div class='field'>"
     "<label for='port'>Port (443 = Secure WSS)</label>"
@@ -260,8 +307,14 @@ static const char CAPTIVE_HTML_PAGE[] =
     "}"
     "window.onload=function(){ scanWifi(); };"
     "document.getElementById('setup-form').onsubmit=function(){"
+    "  var sel=document.getElementById('ssid-select');"
+    "  var inp=document.getElementById('ssid');"
+    "  if(sel.value && sel.value !== '__custom__'){"
+    "    inp.value = sel.value;"
+    "  }"
     "  var btn=document.getElementById('sub-btn');"
-    "  btn.disabled=true; btn.textContent='Saving & Rebooting Speaker...';"
+    "  btn.textContent='Saving & Rebooting Speaker...';"
+    "  setTimeout(function(){ btn.disabled = true; }, 100);"
     "};"
     "</script></body></html>";
 
@@ -289,20 +342,61 @@ static const char CAPTIVE_SUCCESS_HTML[] =
 // ============================================================================
 static esp_err_t root_get_handler(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/html");
-  httpd_resp_send(req, CAPTIVE_HTML_PAGE, HTTPD_RESP_USE_STRLEN);
+  httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+  httpd_resp_set_hdr(req, "Pragma", "no-cache");
+  httpd_resp_set_hdr(req, "Expires", "0");
+  httpd_resp_send_chunk(req, CAPTIVE_HTML_TOP, HTTPD_RESP_USE_STRLEN);
+
+  char dynamic_middle[512];
+  snprintf(dynamic_middle, sizeof(dynamic_middle),
+    "<div class='badge-row'>"
+    "<span class='badge-id'>ID: %s</span>"
+    "<span class='badge-mac'>MAC: %s</span>"
+    "</div>"
+    "<span class='status-pill' style='color:%s;'>%s</span>"
+    "</div>",
+    s_portal_device_id[0] ? s_portal_device_id : "SPK-000001",
+    s_portal_mac_address[0] ? s_portal_mac_address : "Unknown",
+    s_portal_is_new_device ? "#38bdf8" : "#10b981",
+    s_portal_is_new_device ? "✨ New Hardware Identified & Bound in NVS" : "🔒 Known Device Bound in NVS (Permanent)");
+
+  httpd_resp_send_chunk(req, dynamic_middle, HTTPD_RESP_USE_STRLEN);
+  httpd_resp_send_chunk(req, CAPTIVE_HTML_BOTTOM, HTTPD_RESP_USE_STRLEN);
+  httpd_resp_send_chunk(req, NULL, 0); // Terminate chunked response
   return ESP_OK;
 }
 
 // Redirect all captive detection URLs (Apple / Android / Windows) to 192.168.4.1
 static esp_err_t captive_redirect_handler(httpd_req_t *req) {
-  // If requesting root or setup, serve directly
   if (strcmp(req->uri, "/") == 0) {
     return root_get_handler(req);
   }
-  // Otherwise, issue HTTP 302 Found redirect to http://192.168.4.1/
+  ESP_LOGI(TAG, "📱 Captive Probe hit: '%s' -> 302 Found Redirect to http://192.168.4.1/", req->uri);
   httpd_resp_set_status(req, "302 Found");
   httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
-  httpd_resp_send(req, NULL, 0);
+  httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+  httpd_resp_set_hdr(req, "Pragma", "no-cache");
+  httpd_resp_set_hdr(req, "Expires", "0");
+  const char redirect_html[] = "<!DOCTYPE html><html><head><meta http-equiv='refresh' content='0;url=http://192.168.4.1/'></head><body>Redirecting to setup...</body></html>";
+  httpd_resp_set_type(req, "text/html");
+  httpd_resp_send(req, redirect_html, HTTPD_RESP_USE_STRLEN);
+  return ESP_OK;
+}
+
+// Global 404 Catch-All: automatically opens setup page for ANY domain requested by phone
+static esp_err_t captive_404_handler(httpd_req_t *req, httpd_err_code_t err) {
+  if (strcmp(req->uri, "/") == 0) {
+    return root_get_handler(req);
+  }
+  ESP_LOGI(TAG, "📱 404 Catch-All Probe: '%s' -> 302 Found Redirect to http://192.168.4.1/", req->uri);
+  httpd_resp_set_status(req, "302 Found");
+  httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+  httpd_resp_set_hdr(req, "Pragma", "no-cache");
+  httpd_resp_set_hdr(req, "Expires", "0");
+  const char redirect_html[] = "<!DOCTYPE html><html><head><meta http-equiv='refresh' content='0;url=http://192.168.4.1/'></head><body>Redirecting to setup...</body></html>";
+  httpd_resp_set_type(req, "text/html");
+  httpd_resp_send(req, redirect_html, HTTPD_RESP_USE_STRLEN);
   return ESP_OK;
 }
 
@@ -313,7 +407,7 @@ static void restart_speaker_task(void *pvParameters) {
 }
 
 static esp_err_t save_post_handler(httpd_req_t *req) {
-  char buf[512] = {0};
+  char buf[1024] = {0};
   int ret = 0, remaining = req->content_len;
 
   if (remaining >= sizeof(buf)) {
@@ -334,7 +428,7 @@ static esp_err_t save_post_handler(httpd_req_t *req) {
 
   char ssid[33] = {0};
   char pass[65] = {0};
-  char host[128] = "speakermonitoring.yhealth.me";
+  char host[128] = "speaker.yhealth.me";
   char port[8] = "443";
 
   parse_query_val(buf, "ssid", ssid, sizeof(ssid));
@@ -347,7 +441,7 @@ static esp_err_t save_post_handler(httpd_req_t *req) {
     return ESP_FAIL;
   }
 
-  ESP_LOGI(TAG, "💾 Saving Wi-Fi from Captive Portal: SSID='%s' Server='%s:%s'",
+  ESP_LOGI(TAG, "💾 Saving Config from Captive Portal: SSID='%s' Server='%s:%s'",
            ssid, host, port);
 
   // Write to NVS flash storage
@@ -355,11 +449,15 @@ static esp_err_t save_post_handler(httpd_req_t *req) {
   if (nvs_open("storage", NVS_READWRITE, &nvs_h) == ESP_OK) {
     nvs_set_str(nvs_h, "wifi_ssid", ssid);
     nvs_set_str(nvs_h, "wifi_pass", pass);
-    nvs_set_str(nvs_h, "server_host", host);
-    nvs_set_str(nvs_h, "server_port", port);
+    if (strlen(host) > 0) {
+      nvs_set_str(nvs_h, "server_host", host);
+    }
+    if (strlen(port) > 0) {
+      nvs_set_str(nvs_h, "server_port", port);
+    }
     nvs_commit(nvs_h);
     nvs_close(nvs_h);
-    ESP_LOGI(TAG, "✅ Credentials successfully burned into NVS Flash!");
+    ESP_LOGI(TAG, "✅ Wi-Fi credentials successfully burned into NVS Flash!");
   } else {
     ESP_LOGE(TAG, "❌ Failed to open NVS storage for writing!");
   }
@@ -427,8 +525,9 @@ static esp_err_t scan_get_handler(httpd_req_t *req) {
 // ============================================================================
 esp_err_t captive_portal_start(const char *custom_ap_name) {
   if (s_is_active) {
-    ESP_LOGW(TAG, "Captive portal is already running.");
-    return ESP_OK;
+    ESP_LOGW(TAG, "Captive portal is already running; cleanly re-starting for fresh setup session...");
+    captive_portal_stop();
+    vTaskDelay(pdMS_TO_TICKS(150));
   }
 
   uint8_t mac[6] = {0};
@@ -444,10 +543,32 @@ esp_err_t captive_portal_start(const char *custom_ap_name) {
   ESP_LOGI(TAG, "🚀 Starting SoftAP Captive Portal: SSID='%s' IP=192.168.4.1",
            s_ap_ssid);
 
+  // Stop Station scanning/connecting completely so SoftAP beacon and radio stay rock-solid
+  esp_wifi_disconnect();
+  esp_wifi_stop();
+
   // Initialize SoftAP netif
   if (!s_ap_netif) {
     s_ap_netif = esp_netif_create_default_wifi_ap();
+  } else {
+    esp_netif_dhcps_stop(s_ap_netif);
   }
+
+  // Configure DHCP server to supply 192.168.4.1 as DNS server (Option 6)
+  // and broadcast RFC 7710 / 8910 Captive Portal Option 114
+  uint8_t offer_dns = 1;
+  esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
+
+  esp_netif_dns_info_t dns_info = {0};
+  dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+  dns_info.ip.u_addr.ip4.addr = inet_addr("192.168.4.1");
+  esp_netif_set_dns_info(s_ap_netif, ESP_NETIF_DNS_MAIN, &dns_info);
+
+  static const char s_dhcp_captive_uri[] = "http://192.168.4.1/";
+  esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI, (void *)s_dhcp_captive_uri, strlen(s_dhcp_captive_uri));
+
+  esp_netif_dhcps_start(s_ap_netif);
+  ESP_LOGI(TAG, "📡 DHCP Server configured: DNS=192.168.4.1 | Captive URI='http://192.168.4.1/'");
 
   // Set mode to AP+STA so scanning still works
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
@@ -464,6 +585,7 @@ esp_err_t captive_portal_start(const char *custom_ap_name) {
   strncpy((char *)ap_config.ap.ssid, s_ap_ssid, sizeof(ap_config.ap.ssid));
 
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
+  ESP_ERROR_CHECK(esp_wifi_start()); // Ensure Wi-Fi radio is actively broadcasting SoftAP beacons!
 
   s_is_active = true;
 
@@ -476,9 +598,13 @@ esp_err_t captive_portal_start(const char *custom_ap_name) {
   config.server_port = 80;
   config.ctrl_port = 32768;
   config.max_open_sockets = 7;
+  config.max_uri_handlers = 24;
   config.lru_purge_enable = true;
 
   if (httpd_start(&s_http_server, &config) == ESP_OK) {
+    // Register global catch-all error handler for 404s (auto-popups portal on phone connect)
+    httpd_register_err_handler(s_http_server, HTTPD_404_NOT_FOUND, captive_404_handler);
+
     httpd_uri_t root_uri = {
         .uri = "/",
         .method = HTTP_GET,
@@ -508,6 +634,9 @@ esp_err_t captive_portal_start(const char *custom_ap_name) {
         "/ncsi.txt",                  // Windows NCSI probe
         "/connecttest.txt",           // Windows 10/11 probe
         "/canonical.html",            // Chrome captive probe
+        "/library/test/success.html", // Apple legacy probe
+        "/success.txt",               // Firefox captive probe
+        "/mobile/status.php",         // Samsung captive probe
     };
     for (int i = 0; i < sizeof(probe_paths) / sizeof(probe_paths[0]); i++) {
       httpd_uri_t probe_uri = {

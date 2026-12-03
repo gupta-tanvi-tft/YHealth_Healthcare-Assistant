@@ -49,10 +49,10 @@ cd yhealth-smart-speaker-backend
 ```
 
 ### Step 2: Configure Environment Variables
-Create `backend/.env` from `backend/.env.example`:
+Create `speaker-backend/.env` from `speaker-backend/.env.example`:
 ```bash
-cp backend/.env.example backend/.env
-nano backend/.env
+cp speaker-backend/.env.example speaker-backend/.env
+nano speaker-backend/.env
 ```
 Ensure the following production credentials are set:
 ```ini

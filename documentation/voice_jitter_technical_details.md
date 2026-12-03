@@ -3,7 +3,9 @@
 ## Executive Summary
 This document provides a comprehensive technical breakdown of the voice architecture, real-time audio pipeline, FreeRTOS buffering mechanisms, WebSocket network transport, and Python backend streaming for the **ESP32-S3 Gemini Live Voice Assistant**.
 
-This file is structured specifically for LLMs and audio engineering systems to diagnose the root causes behind **sudden high voice jitter, micro-stutters, robotic pitch artifacts, and audio buffer underruns**.
+> 💡 **What is Audio Jitter in Plain Words?**  
+> Imagine listening to someone speaking on the radio: if the signal stutters, skips words, or sounds robotic, that's called *jitter*. It happens when Wi-Fi packets arrive unevenly.  
+> To fix this, our smart speaker stores about **300 to 600 milliseconds of speech ahead of time in a memory cushion (buffer)**. That way, if Wi-Fi hiccups for a fraction of a second, the speaker keeps playing smoothly without any gaps!
 
 ---
 
@@ -27,16 +29,16 @@ This file is structured specifically for LLMs and audio engineering systems to d
 
 ---
 
-## 2. Firmware Deep-Dive (`main.c` & `bsp_board.c`)
+## 2. Firmware Deep-Dive (`hardware/main/main.c` & `hardware/main/bsp_board.c`)
 
 ### 2.1 Audio Playback Ringbuffer & FreeRTOS Task Configuration
 The ESP32 uses a FreeRTOS RingBuffer (`s_audio_play_rb`) to buffer incoming binary PCM chunks from WebSocket.
 
 ```c
-// Ringbuffer Creation (main.c)
+// Ringbuffer Creation (hardware/main/main.c)
 s_audio_play_rb = xRingbufferCreate(65536, RINGBUF_TYPE_BYTEBUF); // 64 KB capacity (~2.0s audio cushion)
 
-// Dedicated Audio Playback Task (main.c)
+// Dedicated Audio Playback Task (hardware/main/main.c)
 xTaskCreatePinnedToCore(audio_playback_task, "audio_play_task", 4096, NULL, 10, NULL, 1);
 ```
 
@@ -145,7 +147,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 
 ---
 
-## 3. Backend Deep-Dive (`server.py`)
+## 3. Backend Deep-Dive (`speaker-backend/server.py`)
 
 ### 3.1 24kHz to 16kHz Resampling Logic
 The backend receives 24kHz PCM from Gemini Live API and downsamples to 16kHz before streaming to the ESP32.
@@ -211,7 +213,7 @@ class SmoothResampler24kTo16k:
 
 ---
 
-### 3.2 Real-Time Flow Control Pacing (`server.py`)
+### 3.2 Real-Time Flow Control Pacing (`speaker-backend/server.py`)
 To prevent flooding or starving the ESP32 ringbuffer, the backend calculates lead time and sleeps in Python `asyncio`.
 
 ```python
@@ -249,7 +251,7 @@ async def gemini_rx_loop():
 The following **5 critical vulnerabilities** are the primary contributors to sudden high jitter, stuttering, and audio dropouts:
 
 ### ❌ Vulnerability 1: The 100ms Ringbuffer Receive Timeout Stall (`pdMS_TO_TICKS(100)`)
-- **Location**: `main.c` in `audio_playback_task`:
+- **Location**: `hardware/main/main.c` in `audio_playback_task`:
   ```c
   uint8_t *item = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &item_size, pdMS_TO_TICKS(100));
   ```
@@ -261,7 +263,7 @@ The following **5 critical vulnerabilities** are the primary contributors to sud
 ---
 
 ### ❌ Vulnerability 2: Python `asyncio.sleep` Timer Resolution & Latency Accumulation
-- **Location**: `server.py` inside `gemini_rx_loop`:
+- **Location**: `speaker-backend/server.py` inside `gemini_rx_loop`:
   ```python
   total_audio_sec = sent_bytes_in_turn / 32000.0
   elapsed_sec = loop.time() - turn_start_time
@@ -277,7 +279,7 @@ The following **5 critical vulnerabilities** are the primary contributors to sud
 ---
 
 ### ❌ Vulnerability 3: Asymmetric Underrun State & The 800ms Stall Window
-- **Location**: `main.c` stall handling:
+- **Location**: `hardware/main/main.c` stall handling:
   ```c
   if (s_turn_complete || empty_stall_ms >= 800) { ... }
   ```
@@ -288,7 +290,7 @@ The following **5 critical vulnerabilities** are the primary contributors to sud
 ---
 
 ### ❌ Vulnerability 4: TCP Packet Nagle Algorithm & Wi-Fi Fragmentation
-- **Location**: ESP32 Wi-Fi & WebSocket Client setup (`wifi_connect.c` & `main.c`).
+- **Location**: ESP32 Wi-Fi & WebSocket Client setup (`hardware/main/wifi_driver` & `hardware/main/main.c`).
 - **Mechanism**:
   By default, TCP sockets use Nagle's algorithm (`TCP_NODELAY` disabled), which buffers small audio chunks (e.g. 512 bytes) on the backend or ESP32 TCP stack before transmitting. This transforms a continuous 32KB/sec stream into bursty 1460-byte MTU arrivals separated by 50–150ms gaps.
 
@@ -303,17 +305,17 @@ The following **5 critical vulnerabilities** are the primary contributors to sud
 
 ## 5. Recommended Remediation & Code Fixes
 
-### Fix 1: Reduce Ringbuffer Receive Timeout to 5ms in `main.c`
+### Fix 1: Reduce Ringbuffer Receive Timeout to 5ms in `hardware/main/main.c`
 Change `pdMS_TO_TICKS(100)` to `pdMS_TO_TICKS(5)` to prevent long DAC starvation blocks when ringbuffer is empty:
 ```diff
 - uint8_t *item = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &item_size, pdMS_TO_TICKS(100));
 + uint8_t *item = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &item_size, pdMS_TO_TICKS(5));
 ```
 
-### Fix 2: Smooth Windowed Pacing in `server.py`
+### Fix 2: Smooth Windowed Pacing in `speaker-backend/server.py`
 Replace absolute cumulative `lead_time` pacing with token bucket or per-chunk micro-pacing (max 10–20ms sleeps) to guarantee steady streaming without long pauses:
 ```python
-# Fixed Pacing Logic in server.py:
+# Fixed Pacing Logic in speaker-backend/server.py:
 target_rate = 32000.0  # bytes per second
 chunk_duration = len(pcm_16k) / target_rate
 now = loop.time()

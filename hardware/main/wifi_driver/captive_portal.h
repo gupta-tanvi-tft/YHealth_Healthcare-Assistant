@@ -26,6 +26,11 @@ esp_err_t captive_portal_start(const char *custom_ap_name);
 void captive_portal_stop(void);
 
 /**
+ * @brief Sets device ID, MAC address, and registration state for display on Captive Portal.
+ */
+void captive_portal_set_identity(const char *device_id, const char *mac_address, bool is_new_device);
+
+/**
  * @brief Checks whether the Captive Portal is actively running.
  */
 bool captive_portal_is_active(void);

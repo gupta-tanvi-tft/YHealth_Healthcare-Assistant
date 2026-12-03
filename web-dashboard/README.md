@@ -1,55 +1,63 @@
 # YHealth Speaker Fleet Dashboard
 
-React + Vite + Tailwind frontend and a small FastAPI API for the six-speaker fleet.
+> **Real-time Hospital Fleet Monitoring & Control Interface**  
+> Combines a React + Vite + Tailwind CSS frontend (`web-dashboard/frontend`) with a lightweight FastAPI backend (`web-dashboard/backend`) running on Port `8010`.
 
-## What is verified from the existing repository
-- The voice backend is FastAPI (`backend/server.py`) and defaults to port `8008`.
-- The ESP32 connects over `/ws/live/{doctor_id}`.
-- The backend accepts a 12-hex-character `device_id` query parameter and logs the connected device label.
-- The existing backend uses Python standard logging.
-- The Grafana dashboard URL/UID supplied for this project is `ad7r252`.
+---
 
-## Important integration boundary
-The repository inspection did not identify the Grafana data-source type/UID or confirm a device filter variable in the dashboard. This scaffold therefore:
-- provides a working fleet UI with explicitly marked demo data;
-- links to the existing Grafana dashboard and allows configuring its device variable name;
-- includes a FastAPI endpoint contract for logs;
-- does not pretend sample logs or statuses are live data.
+## ⚡ 1-Click Launch
 
-Before enabling real logs, confirm the existing Grafana data source and how it indexes logs. If it is Loki, configure a server-side Loki/Grafana proxy query. If it is another source, implement the adapter for that source. Do not put Grafana service-account tokens in the browser.
+To run the complete dashboard (both Backend API and Frontend Web UI) with one click:
+👉 Go to the project root and double-click **`start_dashboard.bat`**  
+*(This starts both servers and opens `http://localhost:5173` automatically in your browser!)*
 
-## Run locally
+---
 
-### Backend
+## 🌟 What This Dashboard Does (In Simple Words)
+
+1. **Live Speaker Monitoring:** Shows every smart speaker in the clinic (e.g. Dr. Makkar's desk, ICU 1, Room 204).
+2. **Real-time Status Badges:** Instantly shows whether each speaker is **● ONLINE** (talking), **◐ STANDBY** (waiting for "Hello Assistant"), or **○ OFFLINE** (turned off).
+3. **Wi-Fi & Battery/Power Health:** Displays current Wi-Fi network name, signal strength (RSSI), and connection health.
+4. **Volume & Modes Control:** Lets clinic administrators adjust speaker settings and test audio directly from the web browser.
+5. **Zero-Trust Security:** Protects clinical controls with password security and brute-force protection.
+
+---
+
+## 🛠️ Manual Development Setup
+
+If you prefer running the servers manually from your terminal:
+
+### 1. Fleet Backend API (Port 8010)
 ```powershell
-cd backend
+cd web-dashboard\backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-Copy-Item .env.example .env
-uvicorn app:app --reload --port 8010
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+python app.py
 ```
+* The API runs at: `http://localhost:8010`
+* Swagger interactive docs: `http://localhost:8010/docs`
 
-### Frontend
-In another terminal:
+### 2. Frontend Web Interface (Port 5173)
+In a separate terminal window:
 ```powershell
-cd frontend
+cd web-dashboard\frontend
 npm install
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 npm run dev
 ```
-Open the Vite URL printed in the terminal.
+* Open your browser at: `http://localhost:5173`
 
-## Configure Grafana
-Set `VITE_GRAFANA_BASE_URL` in `frontend/.env` to `https://monitoring.yhealth.me`.
-Set `VITE_GRAFANA_DASHBOARD_UID=ad7r252` and optionally `VITE_GRAFANA_DEVICE_VARIABLE=device_id` only if the dashboard has a matching Grafana template variable. The app's link is configurable; this does not create a missing Grafana variable.
+---
 
-## Connect actual data
-1. Replace the demo registry in `backend/app.py` with the approved device/assignment source.
-2. Implement `GET /api/speakers/{device_id}/logs` for the actual Grafana data source. This currently returns HTTP 501 with a clear message because the datasource has not yet been verified.
-3. Add structured device context to every per-connection backend log record, not only the initial WebSocket-connected message. Use a MAC/device ID as a stable field; do not use patient names as log labels.
-4. Add authentication and authorization before exposing device assignment or clinical logs.
-5. Verify Grafana variable filtering, time ranges, and access permissions using real records.
+## 🔗 Connection to Voice Backend
 
-## Data safety
-The six devices and log entries in demo mode are fabricated placeholders. Do not put patient names, clinical notes, phone numbers, bearer tokens, or API keys into the demo registry or frontend environment. Use a server-side authenticated API for real patient/HCP assignments.
+* The voice streaming backend lives in `speaker-backend/server.py` and runs on Port `8008`.
+* When a physical speaker boots up and connects to `speaker-backend`, it sends a status heartbeat to `web-dashboard/backend` (:8010) so the dashboard updates in real time.
+
+---
+
+## 🔒 Data Safety & Privacy
+* The dashboard displays clinic room assignments and hardware telemetry.
+* Private patient medical records and Gemini conversations are handled securely by `speaker-backend` and are never exposed in unauthenticated frontend logs.

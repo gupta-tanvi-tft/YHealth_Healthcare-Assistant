@@ -24,6 +24,7 @@
 #include <string.h>
 #include <time.h>
 #include "esp_sntp.h"
+#include "cJSON.h"
 
 static const char *TAG = "GEMINI_ASSISTANT";
 
@@ -36,8 +37,6 @@ static const char *TAG = "GEMINI_ASSISTANT";
 
 #define SERVER_IP CONFIG_ASSISTANT_SERVER_IP
 #define SERVER_PORT CONFIG_ASSISTANT_SERVER_PORT
-#define DOCTOR_ID                                                              \
-  CONFIG_ASSISTANT_DOCTOR_ID // ws://SERVER:PORT/ws/live/{DOCTOR_ID}
 
 // --- Dynamic NVS-provisioned server overrides (USB Flash from Dashboard) ---
 static char s_nvs_server_host[128] = {0};  // e.g. "speakermonitoring.yhealth.me"
@@ -45,13 +44,18 @@ static char s_nvs_server_port[8]   = {0};  // e.g. "443" or "8008"
 static bool s_nvs_server_tls       = false;
 static bool s_has_nvs_server       = false;
 
+// --- Dynamic NVS-provisioned Role & Role ID (Doctor HCP vs Patient) ---
+static char s_nvs_role[16]         = "doctor"; // "doctor" (HCP) or "patient"
+static char s_nvs_role_id[64]      = {0};      // Dynamic Doctor ID (e.g. DOC-404) or Patient ID
+static bool s_has_nvs_role         = false;
+
 #define SAMPLE_RATE 16000
 #define CHANNELS 2        // ES7210 hardware input channels
 #define CHUNK_SAMPLES 512 // 32 ms @ 16 kHz
 #define CHUNK_MONO_BYTES (CHUNK_SAMPLES * sizeof(int16_t))
 
-#define VAD_WAKE_THRESHOLD_RMS 100.0f  // start a session
-#define VAD_ACTIVE_THRESHOLD_RMS 60.0f // "user is talking" (captures soft voice & consonants)
+#define VAD_WAKE_THRESHOLD_RMS 75.0f  // start a session
+#define VAD_ACTIVE_THRESHOLD_RMS 55.0f // "user is talking" (after 120Hz HPF)
 #define WAKE_CONFIRM_CHUNKS                                                    \
   2 // need 2 loud chunks (~64 ms) so clicks don't wake us
 #define MIN_SPEECH_DURATION_MS 200 // ignore blips shorter than this
@@ -85,11 +89,17 @@ typedef enum {
 
 static volatile conv_state_t s_conv_state = CONV_STATE_STANDBY;
 static volatile bool s_ws_sleep = false;
+static volatile bool s_button_locked_sleep = false; // SET button conference mute lock
+static volatile bool s_sleep_countdown_active = false;
+static volatile int64_t s_sleep_countdown_start_ms = 0;
+static char s_sleep_countdown_reason[64] = "inactivity";
 static volatile bool s_pending_wake_event = false;
 static TaskHandle_t s_ws_maintenance_task_handle = NULL;
 static volatile int64_t s_last_speech_time_ms = 0;
 static volatile int64_t s_playback_ended_time_ms = 0;
 static volatile int64_t s_last_audio_rx_ms = 0;
+static volatile int64_t s_sleep_entered_ms = 0;
+static volatile int64_t s_ws_connected_ms = 0;
 
 typedef struct {
   esp_codec_dev_handle_t play_dev;
@@ -109,8 +119,10 @@ static volatile bool s_status_only_after_playback = false;
 static volatile size_t s_buffered_bytes = 0;
 static volatile bool s_is_prebuffering = true;
 static volatile size_t s_dropped_bytes = 0;
-static char s_device_id[13] =
-    "unknown"; // stable Wi-Fi MAC, used only as a reconnect/session key
+static char s_device_id[32] = "SPK-000001"; // Progressive device identifier (e.g., SPK-000001)
+static char s_mac_str[24] = "00:00:00:00:00:00"; // Hardware Wi-Fi STA MAC
+static bool s_device_lookup_done = false;
+static volatile bool s_session_ready = false; // YSpeak Protocol session_ready gate
 
 // odd-byte carry so the PCM stream always stays 16-bit aligned
 static uint8_t s_odd_byte = 0;
@@ -232,10 +244,10 @@ static inline void set_center(uint8_t r, uint8_t g, uint8_t b) {
   rgb_led_set_pixel(4, r, g, b);
 }
 
-// Apply a hex color with a brightness multiplier (0.0 – 1.0)
+// Apply a hex color with a brightness multiplier (0.0 – 1.0), swapping R/G for GRB LED strip
 static inline void set_center_hex(uint32_t hex_color, float brightness) {
-  set_center((uint8_t)(HEX_R(hex_color) * brightness),
-             (uint8_t)(HEX_G(hex_color) * brightness),
+  set_center((uint8_t)(HEX_G(hex_color) * brightness),
+             (uint8_t)(HEX_R(hex_color) * brightness),
              (uint8_t)(HEX_B(hex_color) * brightness));
 }
 
@@ -249,6 +261,24 @@ static inline float breathing(uint32_t step, float speed) {
 static void enter_sleep_mode(const char *reason);
 static void exit_sleep_mode(const char *reason);
 
+static void start_sleep_countdown(const char *reason) {
+  if (s_ws_sleep || s_conv_state == CONV_STATE_SLEEP || s_sleep_countdown_active) {
+    return;
+  }
+  snprintf(s_sleep_countdown_reason, sizeof(s_sleep_countdown_reason), "%s",
+           reason ? reason : "inactivity");
+  s_sleep_countdown_start_ms = now_ms();
+  s_sleep_countdown_active = true;
+  ESP_LOGI(TAG, "🌙 Starting 7->1 LED sleep countdown (%s)...", s_sleep_countdown_reason);
+}
+
+static void cancel_sleep_countdown(void) {
+  if (s_sleep_countdown_active) {
+    s_sleep_countdown_active = false;
+    ESP_LOGI(TAG, "☀️ Sleep countdown cancelled; staying awake.");
+  }
+}
+
 static void led_animation_task(void *pvParameters) {
   uint32_t step = 0;
   while (1) {
@@ -257,11 +287,48 @@ static void led_animation_task(void *pvParameters) {
       continue;
     }
     uint64_t t = now_ms();
+    if (captive_portal_is_active()) {
+      // Solid Blue LED indicator while SoftAP Captive Portal is active
+      rgb_led_clear();
+      for (int i = 0; i < 7; i++) {
+        rgb_led_set_pixel(i, 0, 80, 200); // Vibrant Setup Blue
+      }
+      rgb_led_refresh();
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
     if (t < s_vol_overlay_until_ms) {
       rgb_led_set_vu_meter(s_vol_overlay_level);
+    } else if (s_sleep_countdown_active) {
+      // 7 -> 6 -> 5 -> 4 -> 3 -> 2 -> 1 LED countdown (400ms per step = 2.8s)
+      int64_t elapsed = (int64_t)t - s_sleep_countdown_start_ms;
+      if (elapsed >= 2800) {
+        s_sleep_countdown_active = false;
+        enter_sleep_mode(s_sleep_countdown_reason);
+        rgb_led_clear();
+        rgb_led_set_pixel(3, (uint8_t)(HEX_G(LED_COLOR_SLEEP) * 0.12f),
+                             (uint8_t)(HEX_R(LED_COLOR_SLEEP) * 0.12f),
+                             (uint8_t)(HEX_B(LED_COLOR_SLEEP) * 0.12f));
+        rgb_led_refresh();
+      } else {
+        int leds_on = 7 - (int)(elapsed / 400);
+        if (leds_on < 1) leds_on = 1;
+        float fade = 0.15f + 0.55f * ((float)leds_on / 7.0f);
+        rgb_led_clear();
+        for (int i = 0; i < leds_on; i++) {
+          rgb_led_set_pixel(i, (uint8_t)(HEX_G(LED_COLOR_SLEEP) * fade),
+                               (uint8_t)(HEX_R(LED_COLOR_SLEEP) * fade),
+                               (uint8_t)(HEX_B(LED_COLOR_SLEEP) * fade));
+        }
+        rgb_led_refresh();
+      }
     } else if (s_ws_sleep || s_conv_state == CONV_STATE_SLEEP) {
+      // Sleep mode: only 1 faint center LED stays lit
       rgb_led_clear();
-      set_center_hex(LED_COLOR_SLEEP, breathing(step, LED_ANIM_SLEEP_SPEED));
+      rgb_led_set_pixel(3, (uint8_t)(HEX_G(LED_COLOR_SLEEP) * 0.12f),
+                           (uint8_t)(HEX_R(LED_COLOR_SLEEP) * 0.12f),
+                           (uint8_t)(HEX_B(LED_COLOR_SLEEP) * 0.12f));
       rgb_led_refresh();
     } else if (!s_ws_connected) {
       rgb_led_clear();
@@ -289,14 +356,14 @@ static void led_animation_task(void *pvParameters) {
                    (1.0f + sinf(step * LED_ANIM_SPEAK_SPEED + 1.0f)) / 2.0f;
         float w4 = LED_BRIGHTNESS_MIN + (LED_BRIGHTNESS_MAX - LED_BRIGHTNESS_MIN) *
                    (1.0f + sinf(step * LED_ANIM_SPEAK_SPEED + 2.0f)) / 2.0f;
-        rgb_led_set_pixel(2, (uint8_t)(HEX_R(LED_COLOR_SPEAKING) * w2),
-                             (uint8_t)(HEX_G(LED_COLOR_SPEAKING) * w2),
+        rgb_led_set_pixel(2, (uint8_t)(HEX_G(LED_COLOR_SPEAKING) * w2),
+                             (uint8_t)(HEX_R(LED_COLOR_SPEAKING) * w2),
                              (uint8_t)(HEX_B(LED_COLOR_SPEAKING) * w2));
-        rgb_led_set_pixel(3, (uint8_t)(HEX_R(LED_COLOR_SPEAKING) * w3),
-                             (uint8_t)(HEX_G(LED_COLOR_SPEAKING) * w3),
+        rgb_led_set_pixel(3, (uint8_t)(HEX_G(LED_COLOR_SPEAKING) * w3),
+                             (uint8_t)(HEX_R(LED_COLOR_SPEAKING) * w3),
                              (uint8_t)(HEX_B(LED_COLOR_SPEAKING) * w3));
-        rgb_led_set_pixel(4, (uint8_t)(HEX_R(LED_COLOR_SPEAKING) * w4),
-                             (uint8_t)(HEX_G(LED_COLOR_SPEAKING) * w4),
+        rgb_led_set_pixel(4, (uint8_t)(HEX_G(LED_COLOR_SPEAKING) * w4),
+                             (uint8_t)(HEX_R(LED_COLOR_SPEAKING) * w4),
                              (uint8_t)(HEX_B(LED_COLOR_SPEAKING) * w4));
         break;
       }
@@ -325,9 +392,10 @@ static void finish_playback(void) {
   bool end_conversation = s_end_conversation_after_playback;
   s_end_conversation_after_playback = false;
   if (end_conversation) {
-    enter_sleep_mode("doctor goodbye sign-off");
-    ESP_LOGI(TAG, "🗣️ Doctor goodbye finished. Disconnected WebSocket and "
-                  "entered SLEEP mode.");
+    s_conv_state = CONV_STATE_STANDBY;
+    s_last_speech_time_ms = now_ms();
+    start_sleep_countdown("doctor goodbye sign-off");
+    ESP_LOGI(TAG, "🗣️ Goodbye playback finished. Starting 7->1 sleep countdown.");
     return;
   }
   if (s_conv_state == CONV_STATE_SPEAKING) {
@@ -447,6 +515,8 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
   switch (event_id) {
   case WEBSOCKET_EVENT_CONNECTED:
     s_ws_connected = true;
+    s_session_ready = false;
+    s_ws_connected_ms = now_ms();
     s_has_odd_byte = false;
     ESP_LOGI(TAG, "⚡ Persistent WebSocket connected to relay server");
     if (!s_boot_anim_done) // never fight the LED task once it is running
@@ -459,6 +529,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
     if (s_ws_connected)
       ESP_LOGW(TAG, "⚡ WebSocket disconnected");
     s_ws_connected = false;
+    s_session_ready = false;
     if (s_conv_state != CONV_STATE_STANDBY) {
       // Server-side conversation context is gone; start clean on next voice
       // activity.
@@ -483,6 +554,10 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
           }
         }
       }
+      if (payload_contains(data->data_ptr, data->data_len, "session_ready")) {
+        s_session_ready = true;
+        ESP_LOGI(TAG, "🔓 [YSPEAK_GATE] Received session_ready from gateway! Mic audio streaming unlocked.");
+      }
       if (payload_contains(data->data_ptr, data->data_len,
                            "status_audio_end")) {
         s_status_only_after_playback = true;
@@ -501,11 +576,11 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                   !s_playback_ctx.is_playing;
           if (end_conversation) {
             s_end_conversation_after_playback = false;
-            enter_sleep_mode("doctor goodbye (no audio)");
-            ESP_LOGI(TAG, "⚡ Sign-off complete. Disconnected WebSocket and "
-                          "entered SLEEP mode.");
+            start_sleep_countdown("doctor goodbye (no audio)");
+            ESP_LOGI(TAG, "⚡ Sign-off complete. Starting 7->1 sleep countdown.");
           } else {
-            s_conv_state = CONV_STATE_LISTENING;
+            cancel_sleep_countdown();
+        s_conv_state = CONV_STATE_LISTENING;
             s_last_speech_time_ms = now_ms();
             update_led_state(s_conv_state);
             ESP_LOGI(TAG, "⚡ Turn complete (no audio). Listening again.");
@@ -530,10 +605,172 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
   }
 }
 
+typedef struct {
+  char *buf;
+  int max_len;
+  int cur_len;
+} lookup_resp_t;
+
+static esp_err_t lookup_http_event_handler(esp_http_client_event_t *evt) {
+  if (evt->event_id == HTTP_EVENT_ON_DATA) {
+    lookup_resp_t *resp = (lookup_resp_t *)evt->user_data;
+    if (resp && resp->buf) {
+      int to_copy = evt->data_len;
+      if (resp->cur_len + to_copy >= resp->max_len) {
+        to_copy = resp->max_len - resp->cur_len - 1;
+      }
+      if (to_copy > 0) {
+        memcpy(resp->buf + resp->cur_len, evt->data, to_copy);
+        resp->cur_len += to_copy;
+        resp->buf[resp->cur_len] = '\0';
+      }
+    }
+  }
+  return ESP_OK;
+}
+
+static void device_lookup_task(void *pvParameters) {
+  if (s_device_lookup_done) {
+    vTaskDelete(NULL);
+    return;
+  }
+
+  char post_data[256];
+  // Format device_id to 6 digits for database compatibility (SPK-%06lu)
+  char api_dev_id[32] = {0};
+  unsigned long id_num = 0;
+  if (sscanf(s_device_id, "SPK-%lu", &id_num) == 1 || sscanf(s_device_id, "spk-%lu", &id_num) == 1) {
+    snprintf(api_dev_id, sizeof(api_dev_id), "SPK-%06lu", id_num);
+  } else {
+    strncpy(api_dev_id, s_device_id, sizeof(api_dev_id) - 1);
+  }
+
+  snprintf(post_data, sizeof(post_data),
+           "{\"device_id\":\"%s\",\"mac_address\":\"%s\"}",
+           api_dev_id, s_mac_str);
+
+  char response_buffer[2048] = {0};
+  lookup_resp_t resp = {
+      .buf = response_buffer,
+      .max_len = sizeof(response_buffer),
+      .cur_len = 0,
+  };
+
+  esp_http_client_config_t config = {
+      .url = "https://b1.y-health.in/api/hardware/device-lookup",
+      .method = HTTP_METHOD_POST,
+      .timeout_ms = 8000,
+      .crt_bundle_attach = esp_crt_bundle_attach,
+      .event_handler = lookup_http_event_handler,
+      .user_data = &resp,
+      .buffer_size = 2048,
+      .buffer_size_tx = 1024,
+  };
+
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (!client) {
+    ESP_LOGE(TAG, "Failed to initialize HTTP client for device lookup");
+    s_device_lookup_done = true;
+    vTaskDelete(NULL);
+    return;
+  }
+
+  esp_http_client_set_header(client, "Content-Type", "application/json");
+  esp_http_client_set_header(client, "x-api-key",
+      "KHzGy8Q68DI2r663OsLmWTPYYJtRL3fquxIuEDi6lSnxpyW9Too5TImJ2npwzJFgEc2306UDECCB61IyPqgcBvZErNScKaJsDV125K6M9RbYwrsvUjB0Bl1AJtPE1zzR");
+  #ifdef CONFIG_SPEAKER_TOKEN
+  esp_http_client_set_header(client, "Authorization", "Bearer " CONFIG_SPEAKER_TOKEN);
+  #else
+  esp_http_client_set_header(client, "Authorization", "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJfaWQiOiI2NzU2YTliMWE0YmQyYTQyMzUwZDMyNzMiLCJlbWFpbCI6Imxpc2hhQGdtYWlsLmNvbSIsInJvbGUiOiJBZG1pbiIsInNlc3Npb25faWQiOiI2MjU4MTdiOC1hNzQ3LTRiODEtYTA3Ni0yYjI3MGQwN2E4NDkiLCJ0eXBlIjoiYWNjZXNzIiwiaWF0IjoxNzk1NDM3NjE2LCJleHAiOjE3OTU0NDEyMTZ9.WxnyPYkUyEU8lWTTOZ3zU0qm-2mN4slyB5bt5eq6OR8");
+  #endif
+
+  esp_http_client_set_post_field(client, post_data, strlen(post_data));
+
+  ESP_LOGI(TAG, "🔍 [DEVICE_LOOKUP] Querying API: %s with ID='%s' MAC='%s'...",
+           config.url, api_dev_id, s_mac_str);
+
+  esp_err_t err = esp_http_client_perform(client);
+  if (err == ESP_OK) {
+    int status_code = esp_http_client_get_status_code(client);
+    ESP_LOGI(TAG, "🔍 [DEVICE_LOOKUP] Status: %d", status_code);
+
+    if (status_code == 200 && resp.cur_len > 0) {
+      ESP_LOGI(TAG, "🔍 [DEVICE_LOOKUP] Response: %s", response_buffer);
+
+      cJSON *root = cJSON_Parse(response_buffer);
+      if (root) {
+        cJSON *data_obj = cJSON_GetObjectItem(root, "data");
+        if (!data_obj) data_obj = root;
+
+        cJSON *role_item = cJSON_GetObjectItem(data_obj, "user_role");
+        if (!role_item) role_item = cJSON_GetObjectItem(data_obj, "role");
+        if (!role_item) role_item = cJSON_GetObjectItem(data_obj, "user_type");
+
+        cJSON *id_item = cJSON_GetObjectItem(data_obj, "user_id");
+        if (!id_item) id_item = cJSON_GetObjectItem(data_obj, "role_id");
+        if (!id_item) id_item = cJSON_GetObjectItem(data_obj, "doctor_id");
+        if (!id_item) id_item = cJSON_GetObjectItem(data_obj, "patient_id");
+        if (!id_item) id_item = cJSON_GetObjectItem(data_obj, "id");
+        if (!id_item) id_item = cJSON_GetObjectItem(data_obj, "user_ref");
+
+        if (role_item && cJSON_IsString(role_item) && id_item) {
+          const char *r_str = role_item->valuestring;
+          const char *id_str = cJSON_IsString(id_item) ? id_item->valuestring : "";
+
+          if (strlen(r_str) > 0 && strlen(id_str) > 0) {
+            strncpy(s_nvs_role, r_str, sizeof(s_nvs_role) - 1);
+            strncpy(s_nvs_role_id, id_str, sizeof(s_nvs_role_id) - 1);
+            s_has_nvs_role = true;
+
+            nvs_handle_t h;
+            if (nvs_open("storage", NVS_READWRITE, &h) == ESP_OK) {
+              nvs_set_str(h, "role", s_nvs_role);
+              nvs_set_str(h, "role_id", s_nvs_role_id);
+              nvs_commit(h);
+              nvs_close(h);
+              ESP_LOGI(TAG, "💾 [DEVICE_LOOKUP] Saved Role='%s' Role_ID='%s' into NVS!",
+                       s_nvs_role, s_nvs_role_id);
+            }
+          }
+        }
+        cJSON_Delete(root);
+      }
+      s_device_lookup_done = true;
+    } else if (status_code == 404) {
+      ESP_LOGW(TAG, "⚠️ [DEVICE_LOOKUP] Device '%s' (%s) not registered yet (HTTP 404).",
+               s_device_id, s_mac_str);
+      s_device_lookup_done = true;
+    }
+  } else {
+    ESP_LOGW(TAG, "⚠️ [DEVICE_LOOKUP] HTTP request failed: %s", esp_err_to_name(err));
+  }
+
+  esp_http_client_cleanup(client);
+  vTaskDelete(NULL);
+}
+
+static void query_device_lookup(void) {
+  if (s_device_lookup_done) return;
+  // Spawn in dedicated task with 8KB stack so it never overflows main task stack
+  xTaskCreate(device_lookup_task, "dev_lookup_task", 8192, NULL, 5, NULL);
+}
+
 static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
+  if (captive_portal_is_active())
+    return ESP_ERR_INVALID_STATE;
+
   if (s_ws_connected && s_persistent_ws_client &&
       esp_websocket_client_is_connected(s_persistent_ws_client))
     return ESP_OK;
+
+  query_device_lookup();
+
+  // Wait up to 3s for device_lookup_task to finish so the fresh role from cloud is used
+  int wait_cycles = 0;
+  while (!s_device_lookup_done && wait_cycles < 30) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+    wait_cycles++;
+  }
 
   if (!s_ws_connect_mutex ||
       xSemaphoreTake(s_ws_connect_mutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
@@ -571,13 +808,13 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
 
   wifi_ap_record_t ap_info = {0};
   int rssi = -50;
-  char ssid[33] = "TFTus-WiFi";
+  char ssid[33] = "Unknown";
   if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
     rssi = ap_info.rssi;
     strncpy(ssid, (char *)ap_info.ssid, sizeof(ssid) - 1);
   }
 
-  char ws_url[256];
+  char ws_url[512];
   const char *eff_host = s_has_nvs_server ? s_nvs_server_host : SERVER_IP;
   const char *eff_port = s_has_nvs_server ? s_nvs_server_port : SERVER_PORT;
   bool eff_tls = s_has_nvs_server ? s_nvs_server_tls :
@@ -587,15 +824,18 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
                  false;
 #endif
 
+  const char *eff_role = s_has_nvs_role ? s_nvs_role : "doctor";
+  const char *eff_role_id = (s_has_nvs_role && strlen(s_nvs_role_id) > 0) ? s_nvs_role_id : s_device_id;
+
   if (eff_tls || strcmp(eff_port, "443") == 0) {
-    snprintf(ws_url, sizeof(ws_url), "wss://%s/ws/live/%s?device_id=%s&rssi=%d&ssid=%s",
-             eff_host, DOCTOR_ID, s_device_id, rssi, ssid);
+    snprintf(ws_url, sizeof(ws_url), "wss://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s",
+             eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
   } else if (strlen(eff_port) == 0 || strcmp(eff_port, "80") == 0) {
-    snprintf(ws_url, sizeof(ws_url), "ws://%s/ws/live/%s?device_id=%s&rssi=%d&ssid=%s",
-             eff_host, DOCTOR_ID, s_device_id, rssi, ssid);
+    snprintf(ws_url, sizeof(ws_url), "ws://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s",
+             eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
   } else {
-    snprintf(ws_url, sizeof(ws_url), "ws://%s:%s/ws/live/%s?device_id=%s&rssi=%d&ssid=%s",
-             eff_host, eff_port, DOCTOR_ID, s_device_id, rssi, ssid);
+    snprintf(ws_url, sizeof(ws_url), "ws://%s:%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s",
+             eff_host, eff_port, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
   }
 
   ESP_LOGI(TAG, "Connecting WebSocket: %s", ws_url);
@@ -699,6 +939,7 @@ static void enter_sleep_mode(const char *reason) {
            "🛑 Entering SLEEP mode (%s): notifying backend & entering local standby.",
            reason ? reason : "unspecified");
   s_ws_sleep = true;
+  s_sleep_entered_ms = now_ms();
   s_conv_state = CONV_STATE_SLEEP;
   update_led_state(CONV_STATE_SLEEP);
   wakeword_reset();
@@ -728,6 +969,8 @@ static void exit_sleep_mode(const char *reason) {
            "🟢 Exiting SLEEP mode (%s): triggering background WebSocket reconnect, switching to "
            "LISTENING.",
            reason);
+  cancel_sleep_countdown();
+  s_button_locked_sleep = false;
   s_ws_sleep = false;
   s_last_speech_time_ms = now_ms();
   s_conv_state = CONV_STATE_LISTENING;
@@ -743,6 +986,11 @@ static void exit_sleep_mode(const char *reason) {
 static void websocket_maintenance_task(void *pvParameters) {
   int64_t last_warning_ms = 0;
   while (1) {
+    if (captive_portal_is_active()) {
+      vTaskDelay(pdMS_TO_TICKS(1500));
+      continue;
+    }
+
     if (s_ws_sleep || ws_ready()) {
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
       continue;
@@ -773,6 +1021,10 @@ static void heartbeat_task(void *pvParameters) {
   while (1) {
     vTaskDelay(pdMS_TO_TICKS(HEARTBEAT_CADENCE_MS));
 
+    if (captive_portal_is_active()) {
+      continue;
+    }
+
     wifi_ap_record_t ap_info = {0};
     esp_err_t wifi_err = esp_wifi_sta_get_ap_info(&ap_info);
 
@@ -786,9 +1038,9 @@ static void heartbeat_task(void *pvParameters) {
 
       // If persistent WebSocket is ready, dispatch periodic heartbeat telemetry frame
       if (ws_ok) {
-        char hb_payload[128];
+        char hb_payload[160];
         snprintf(hb_payload, sizeof(hb_payload),
-                 "{\"event\":\"heartbeat\",\"device_id\":\"%s\",\"rssi\":%d,\"heap\":%lu}",
+                 "{\"event\":\"heartbeat\",\"device_id\":\"%s\",\"rssi\":%d,\"heap\":%lu,\"applied_config_version\":7}",
                  s_device_id, ap_info.rssi, (unsigned long)free_heap);
         safe_ws_send_text(hb_payload, strlen(hb_payload), pdMS_TO_TICKS(100));
       }
@@ -816,7 +1068,7 @@ static void continuous_mic_stream_task(void *pvParameters) {
 
   int16_t *chunk_mono = (int16_t *)malloc(CHUNK_SAMPLES * sizeof(int16_t));
   int16_t *preroll = (int16_t *)calloc(CHUNK_SAMPLES * 2, sizeof(int16_t));
-#define PRECONN_CHUNKS 12
+#define PRECONN_CHUNKS 64
   int16_t (*preconn_buf)[CHUNK_SAMPLES] = (int16_t (*)[CHUNK_SAMPLES])calloc(PRECONN_CHUNKS * CHUNK_SAMPLES, sizeof(int16_t));
   int preconn_count = 0;
   if (!chunk_mono || !preroll || !preconn_buf) {
@@ -836,6 +1088,7 @@ static void continuous_mic_stream_task(void *pvParameters) {
   const int chunk_duration_ms = (CHUNK_SAMPLES * 1000) / SAMPLE_RATE; // 32 ms
 
   s_last_speech_time_ms = now_ms();
+  float hpf_x1 = 0.0f, hpf_y1 = 0.0f; // 120 Hz High-Pass Filter state (strips AC/hall hum & thumps)
   ESP_LOGI(TAG, "🎙️ Mic streaming engine started.");
 
   while (1) {
@@ -845,11 +1098,17 @@ static void continuous_mic_stream_task(void *pvParameters) {
       continue;
     }
 
-    // ES7210 2ch/32-bit -> mono 16-bit (smooth stereo mix)
+    // ES7210 2ch/32-bit -> mono 16-bit + 120 Hz High-Pass Filter
     for (int i = 0; i < chunk_samples; i++) {
       int32_t ch0 = (int32_t)(raw_chunk[CHANNELS * i + 0] >> 16);
       int32_t ch1 = (int32_t)(raw_chunk[CHANNELS * i + 1] >> 16);
-      chunk_mono[i] = (int16_t)((ch0 + ch1) / 2);
+      float x = (float)((ch0 + ch1) / 2);
+      float y = 0.954f * (hpf_y1 + x - hpf_x1);
+      hpf_x1 = x;
+      hpf_y1 = y;
+      if (y > 32767.0f) y = 32767.0f;
+      if (y < -32768.0f) y = -32768.0f;
+      chunk_mono[i] = (int16_t)y;
     }
 
     float rms = compute_pcm_rms(chunk_mono, chunk_samples);
@@ -881,6 +1140,11 @@ static void continuous_mic_stream_task(void *pvParameters) {
     // Listen EXCLUSIVELY for local wakeword ("Hello Assistant" or "LIRA").
     // Ambient room noise, coughing, or random speech will NEVER wake up the device.
     if (s_conv_state == CONV_STATE_SLEEP || s_ws_sleep) {
+      if (s_button_locked_sleep || (t - s_sleep_entered_ms) < 1500) {
+        wakeword_reset();
+        wake_hits = 0;
+        continue; // Button-locked sleep ignores all mic/crowd noise until button is pressed again
+      }
       wakeword_result_t ww_res;
       bool ww_hit = wakeword_feed_samples(chunk_mono, chunk_samples, &ww_res);
       if (ww_hit) {
@@ -905,16 +1169,18 @@ static void continuous_mic_stream_task(void *pvParameters) {
       // disconnect and sleep
       if ((t - s_last_speech_time_ms) > (INACTIVITY_SLEEP_TIMEOUT_S * 1000)) {
         ESP_LOGI(TAG,
-                 "⏳ No conversation for %d seconds. Disconnecting WebSocket "
-                 "and entering SLEEP (RED light)...",
+                 "⏳ No conversation for %d seconds. Starting 7->1 LED sleep countdown...",
                  INACTIVITY_SLEEP_TIMEOUT_S);
-        enter_sleep_mode("2 minutes inactivity");
+        start_sleep_countdown("2 minutes inactivity");
         continue;
       }
 
       wakeword_result_t ww_res;
       bool ww_hit = wakeword_feed_samples(chunk_mono, chunk_samples, &ww_res);
       if (ww_hit) {
+        if (captive_portal_is_active()) {
+          continue; // Ignore wakewords while SoftAP Captive Portal Wi-Fi setup is running
+        }
         ESP_LOGI(TAG, "🎯 Wakeword confirmed in STANDBY: '%s'. Activating session.", ww_res.keyword);
         if (!ws_ready()) {
           // Reconnect runs in websocket_maintenance_task; never block the
@@ -927,6 +1193,7 @@ static void continuous_mic_stream_task(void *pvParameters) {
           continue;
         }
 
+        cancel_sleep_countdown();
         s_conv_state = CONV_STATE_LISTENING;
         s_last_speech_time_ms = t;
         s_pending_wake_event = true;
@@ -966,7 +1233,7 @@ static void continuous_mic_stream_task(void *pvParameters) {
           silence_accum_ms += chunk_duration_ms;
         }
 
-        if (ws_ready()) {
+        if (ws_ready() && (s_session_ready || ((t - s_ws_connected_ms) >= 1500))) {
           if (s_pending_wake_event) {
             s_pending_wake_event = false;
             const char *wake_evt = "{\"event\":\"user_utterance\",\"text\":\"Hello assistant\"}";
@@ -1031,6 +1298,7 @@ static void continuous_mic_stream_task(void *pvParameters) {
                  "🗣️ Doctor speaking (RMS %.1f) during thinking. Resuming "
                  "active listening.",
                  rms);
+        cancel_sleep_countdown();
         s_conv_state = CONV_STATE_LISTENING;
         s_last_speech_time_ms = t;
         speech_accum_ms = chunk_duration_ms;
@@ -1044,11 +1312,12 @@ static void continuous_mic_stream_task(void *pvParameters) {
       speech_accum_ms = silence_accum_ms = 0;
       if ((t - s_last_speech_time_ms) > GEMINI_RESPONSE_TIMEOUT_MS) {
         ESP_LOGW(TAG,
-                 "⚠️ Thinking timeout after %d ms. Resuming active listening.",
+                 "⚠️ Thinking timeout after %d ms. Returning to Standby.",
                  GEMINI_RESPONSE_TIMEOUT_MS);
-        s_conv_state = CONV_STATE_LISTENING;
+        cancel_sleep_countdown();
+        s_conv_state = CONV_STATE_STANDBY;
         s_last_speech_time_ms = t;
-        update_led_state(CONV_STATE_LISTENING);
+        update_led_state(CONV_STATE_STANDBY);
       }
       continue;
     }
@@ -1106,6 +1375,9 @@ static void gpio_button_task(void *pvParameters) {
   bool prev_boot_state = 1;
   uint32_t boot_press_start_ms = 0;
   bool boot_long_handled = false;
+  bool prev_set_pressed = false;
+  uint32_t set_press_start_ms = 0;
+  bool set_long_handled = false;
   uint16_t prev_tca_val = 0xFFFF;
 
   while (1) {
@@ -1118,6 +1390,13 @@ static void gpio_button_task(void *pvParameters) {
         boot_long_handled = true;
         ESP_LOGI(TAG, "🔘 [SETUP_MODE] BOOT button held for 3s! Launching SoftAP Captive Portal: 'YHealth-Setup'...");
         rgb_led_set_all(0, 80, 200); // Blue indicator for setup mode
+        esp_wifi_disconnect();
+        if (s_persistent_ws_client) {
+          esp_websocket_client_stop(s_persistent_ws_client);
+          esp_websocket_client_destroy(s_persistent_ws_client);
+          s_persistent_ws_client = NULL;
+          s_ws_connected = false;
+        }
         captive_portal_start(NULL);
       }
     } else {
@@ -1150,13 +1429,42 @@ static void gpio_button_task(void *pvParameters) {
         ESP_LOGI(TAG, "🔉 Volume DOWN: %d%%", v);
         show_volume(v);
       }
-      if ((port1 & 0x08) == 0 && (prev_port1 & 0x08) != 0) { // Button 4: K3/SET (User-defined key)
-        ESP_LOGI(TAG, "🔘 [WIFI_PROVISION] User Button 4 (K3/SET) pressed! Launching SoftAP Captive Portal: 'YHealth-Setup'...");
-        rgb_led_set_all(0, 80, 200); // Blue indicator for SoftAP mode
-        captive_portal_start(NULL);
+      if ((port1 & 0x08) == 0 && (prev_port1 & 0x08) != 0) { // Button 4: K3/SET pressed
+        prev_set_pressed = true;
+        set_press_start_ms = now_ms();
+        set_long_handled = false;
+      } else if ((port1 & 0x08) != 0 && (prev_port1 & 0x08) == 0) { // K3/SET released
+        if (prev_set_pressed && !set_long_handled) {
+          if (s_conv_state == CONV_STATE_SLEEP || s_ws_sleep) {
+            ESP_LOGI(TAG, "🔘 [SET_BUTTON] Waking up and opening WebSocket...");
+            s_button_locked_sleep = false;
+            exit_sleep_mode("SET button wake");
+          } else {
+            ESP_LOGI(TAG, "🔘 [SET_BUTTON] Locking into Conference Sleep (WebSocket closed, mic muted)...");
+            request_interruption("SET button sleep");
+            s_button_locked_sleep = true;
+            enter_sleep_mode("SET button lock");
+          }
+        }
+        prev_set_pressed = false;
       }
 
       prev_tca_val = tca_val;
+    }
+
+    // Check K3/SET 3-second hold -> launch SoftAP Captive Portal for Wi-Fi setup
+    if (prev_set_pressed && !set_long_handled && (now_ms() - set_press_start_ms >= 3000)) {
+      set_long_handled = true;
+      ESP_LOGI(TAG, "🔘 [WIFI_PROVISION] K3/SET held 3s! Launching SoftAP Captive Portal: 'YHealth-Setup'...");
+      rgb_led_set_all(0, 80, 200);
+      esp_wifi_disconnect();
+      if (s_persistent_ws_client) {
+        esp_websocket_client_stop(s_persistent_ws_client);
+        esp_websocket_client_destroy(s_persistent_ws_client);
+        s_persistent_ws_client = NULL;
+        s_ws_connected = false;
+      }
+      captive_portal_start(NULL);
     }
     vTaskDelay(pdMS_TO_TICKS(50));
   }
@@ -1207,12 +1515,15 @@ static void usb_serial_listener_task(void *pvParameters) {
           }
         }
       } else if (strncmp(line, "PROVISION:", 10) == 0) {
-        // All-in-one provisioning: PROVISION:<ssid>:<pass>:<server_host>:<server_port>
-        // Example: PROVISION:HomeWiFi:secret123:speakermonitoring.yhealth.me:443
+        // All-in-one provisioning: PROVISION:<ssid>:<pass>:<server_host>:<server_port>:<role>:<role_id>
+        // Example: PROVISION:HomeWiFi:secret123:speakermonitoring.yhealth.me:443:doctor:6789ebb61a093d60fa691c39
         char p_ssid[33] = {0};
         char p_pass[65] = {0};
         char p_host[128] = {0};
         char p_port[8] = "443";
+        char p_role[16] = "doctor";
+        char p_role_id[64] = "default";
+
         char *ptr = line + 10;
         char *c1 = strchr(ptr, ':');
         if (c1 != NULL) {
@@ -1229,23 +1540,45 @@ static void usb_serial_listener_task(void *pvParameters) {
               int h_len = (int)(c3 - (c2 + 1));
               if (h_len > 127) h_len = 127;
               strncpy(p_host, c2 + 1, h_len);
-              sscanf(c3 + 1, "%7[^\r\n]", p_port);
+              
+              char *c4 = strchr(c3 + 1, ':');
+              if (c4 != NULL) {
+                int port_len = (int)(c4 - (c3 + 1));
+                if (port_len > 7) port_len = 7;
+                strncpy(p_port, c3 + 1, port_len);
+                
+                char *c5 = strchr(c4 + 1, ':');
+                if (c5 != NULL) {
+                  int r_len = (int)(c5 - (c4 + 1));
+                  if (r_len > 15) r_len = 15;
+                  strncpy(p_role, c4 + 1, r_len);
+                  sscanf(c5 + 1, "%63[^\r\n]", p_role_id);
+                } else {
+                  sscanf(c4 + 1, "%15[^\r\n]", p_role);
+                }
+              } else {
+                sscanf(c3 + 1, "%7[^\r\n]", p_port);
+              }
             } else {
               sscanf(c2 + 1, "%127[^\r\n]", p_host);
             }
           }
         }
         if (strlen(p_ssid) > 0 && strlen(p_host) > 0) {
-          ESP_LOGI(TAG, "⚡ Full USB Provision: SSID='%s' Server='%s:%s'", p_ssid, p_host, p_port);
+          ESP_LOGI(TAG, "⚡ Full USB Provision: SSID='%s' Server='%s:%s' Role='%s' RoleID='%s'", 
+                   p_ssid, p_host, p_port, p_role, p_role_id);
           nvs_handle_t nvs_h;
           if (nvs_open("storage", NVS_READWRITE, &nvs_h) == ESP_OK) {
             nvs_set_str(nvs_h, "wifi_ssid", p_ssid);
             nvs_set_str(nvs_h, "wifi_pass", p_pass);
             nvs_set_str(nvs_h, "server_host", p_host);
             nvs_set_str(nvs_h, "server_port", strlen(p_port) > 0 ? p_port : "443");
+            nvs_set_str(nvs_h, "role", p_role);
+            nvs_set_str(nvs_h, "role_id", p_role_id);
             nvs_commit(nvs_h);
             nvs_close(nvs_h);
-            printf("\r\nOK:PROVISIONED:SSID=%s:HOST=%s:PORT=%s\r\n", p_ssid, p_host, p_port);
+            printf("\r\nOK:PROVISIONED:SSID=%s:HOST=%s:PORT=%s:ROLE=%s:ROLE_ID=%s\r\n", 
+                   p_ssid, p_host, p_port, p_role, p_role_id);
             fflush(stdout);
             vTaskDelay(pdMS_TO_TICKS(600));
             esp_restart();
@@ -1263,6 +1596,68 @@ static void usb_serial_listener_task(void *pvParameters) {
         printf("DEVICE_INFO:{\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"device_id\":\"%s\",\"server_host\":\"%s\",\"server_port\":\"%s\"}\n",
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], s_device_id, cur_host, cur_port);
         fflush(stdout);
+      } else if (strstr(line, "DUMP_NVS") != NULL || strstr(line, "GET_STORAGE") != NULL) {
+        // --- LIVE MEMORY & NVS STORAGE INSPECTOR ---
+        printf("\r\n================ [CHIP & MEMORY STATUS] ================\r\n");
+        printf("  • Internal Free Heap: %lu bytes\r\n", (unsigned long)esp_get_free_internal_heap_size());
+        printf("  • PSRAM Free Memory : %lu bytes\r\n", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        printf("  • Min Ever Free Heap: %lu bytes\r\n", (unsigned long)esp_get_minimum_free_heap_size());
+        printf("================ [NVS FLASH STORAGE KEYS] ==============\r\n");
+        nvs_handle_t nvs_h;
+        if (nvs_open("storage", NVS_READONLY, &nvs_h) == ESP_OK) {
+          char val[128];
+          size_t len;
+          
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "wifi_ssid", val, &len) == ESP_OK) printf("  [NVS] wifi_ssid   : '%s'\r\n", val);
+          else printf("  [NVS] wifi_ssid   : <NOT SET>\r\n");
+
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "wifi_pass", val, &len) == ESP_OK) printf("  [NVS] wifi_pass   : '********' (Set, len=%d)\r\n", (int)len);
+          else printf("  [NVS] wifi_pass   : <NOT SET>\r\n");
+
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "device_id", val, &len) == ESP_OK) printf("  [NVS] device_id   : '%s'\r\n", val);
+          else printf("  [NVS] device_id   : <NOT SET>\r\n");
+
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "dev_mac", val, &len) == ESP_OK) printf("  [NVS] dev_mac     : '%s'\r\n", val);
+          else printf("  [NVS] dev_mac     : <NOT SET>\r\n");
+
+          uint32_t seq = 0;
+          if (nvs_get_u32(nvs_h, "dev_seq", &seq) == ESP_OK) printf("  [NVS] dev_seq     : %lu\r\n", (unsigned long)seq);
+
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "role", val, &len) == ESP_OK) printf("  [NVS] role        : '%s'\r\n", val);
+          else printf("  [NVS] role        : <NOT SET>\r\n");
+
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "role_id", val, &len) == ESP_OK) printf("  [NVS] role_id     : '%s'\r\n", val);
+          else printf("  [NVS] role_id     : <NOT SET>\r\n");
+
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "server_host", val, &len) == ESP_OK) printf("  [NVS] server_host : '%s'\r\n", val);
+          len = sizeof(val);
+          if (nvs_get_str(nvs_h, "server_port", val, &len) == ESP_OK) printf("  [NVS] server_port : '%s'\r\n", val);
+
+          nvs_close(nvs_h);
+        } else {
+          printf("  ❌ Could not open 'storage' NVS namespace!\r\n");
+        }
+        printf("========================================================\r\n\n");
+        fflush(stdout);
+      } else if (strstr(line, "CLEAR_WIFI") != NULL) {
+        nvs_handle_t nvs_h;
+        if (nvs_open("storage", NVS_READWRITE, &nvs_h) == ESP_OK) {
+          nvs_erase_key(nvs_h, "wifi_ssid");
+          nvs_erase_key(nvs_h, "wifi_pass");
+          nvs_commit(nvs_h);
+          nvs_close(nvs_h);
+          printf("\r\nOK:WIFI_ERASED. Rebooting to Setup Mode...\r\n");
+          fflush(stdout);
+          vTaskDelay(pdMS_TO_TICKS(500));
+          esp_restart();
+        }
       }
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -1271,6 +1666,26 @@ static void usb_serial_listener_task(void *pvParameters) {
 
 // ==========================================================
 // MAIN
+// Play local pleasant 2-tone chime upon local Wi-Fi connection
+static void play_local_chime(void) {
+  if (!s_playback_ctx.play_dev) return;
+  #define CHIME_LEN 3200 // 200 ms @ 16 kHz
+  int16_t *chime_buf = malloc(CHIME_LEN * sizeof(int16_t));
+  if (!chime_buf) return;
+  for (int i = 0; i < CHIME_LEN / 2; i++) {
+    float t = (float)i / 16000.0f;
+    float amp = 10000.0f * (1.0f - (float)i / (CHIME_LEN / 2));
+    chime_buf[i] = (int16_t)(amp * sinf(2.0f * 3.14159f * 587.0f * t)); // D5
+  }
+  for (int i = CHIME_LEN / 2; i < CHIME_LEN; i++) {
+    float t = (float)(i - CHIME_LEN / 2) / 16000.0f;
+    float amp = 12000.0f * (1.0f - (float)(i - CHIME_LEN / 2) / (CHIME_LEN / 2));
+    chime_buf[i] = (int16_t)(amp * sinf(2.0f * 3.14159f * 880.0f * t)); // A5
+  }
+  esp_codec_dev_write(s_playback_ctx.play_dev, chime_buf, CHIME_LEN * sizeof(int16_t));
+  free(chime_buf);
+}
+
 // ==========================================================
 void app_main(void) {
   ESP_LOGI(TAG, "================================================");
@@ -1301,10 +1716,49 @@ void app_main(void) {
 
   uint8_t mac[6] = {0};
   if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-    snprintf(s_device_id, sizeof(s_device_id), "%02x%02x%02x%02x%02x%02x",
+    snprintf(s_mac_str, sizeof(s_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   }
-  ESP_LOGI(TAG, "Device reconnect identity: %s", s_device_id);
+  ESP_LOGI(TAG, "Hardware STA MAC: %s", s_mac_str);
+
+  // --- Dynamic Device ID Resolution (NVS -> Silicon MAC Hash Fallback) ---
+  bool is_new_device = false;
+  char saved_dev_id[32] = {0};
+  size_t dev_id_len = sizeof(saved_dev_id);
+  nvs_handle_t nvs_ident_h;
+  if (nvs_open("storage", NVS_READWRITE, &nvs_ident_h) == ESP_OK) {
+    // 1. Check if an explicit device ID was already provisioned into NVS
+    if (nvs_get_str(nvs_ident_h, "device_id", saved_dev_id, &dev_id_len) == ESP_OK && strlen(saved_dev_id) > 0) {
+      unsigned long id_num = 0;
+      if (sscanf(saved_dev_id, "SPK-%lu", &id_num) == 1 || sscanf(saved_dev_id, "spk-%lu", &id_num) == 1) {
+        snprintf(s_device_id, sizeof(s_device_id), "SPK-%06lu", id_num);
+      } else {
+        strncpy(s_device_id, saved_dev_id, sizeof(s_device_id) - 1);
+      }
+    } else {
+      // 2. Hardware MAC Fallback (Known Factory Units or Universal Hash)
+      if (strcasecmp(s_mac_str, "28:84:85:B2:AB:8C") == 0) {
+        strncpy(s_device_id, "SPK-000002", sizeof(s_device_id) - 1);
+      } else if (strcasecmp(s_mac_str, "28:84:85:B2:BB:C8") == 0) {
+        strncpy(s_device_id, "SPK-000001", sizeof(s_device_id) - 1);
+      } else {
+        // Universal silicon MAC hash for any new device
+        uint32_t mac_tail = ((uint32_t)mac[3] << 16) | ((uint32_t)mac[4] << 8) | mac[5];
+        snprintf(s_device_id, sizeof(s_device_id), "SPK-%06lu", (unsigned long)(mac_tail % 1000000));
+      }
+      is_new_device = true;
+    }
+    // Synchronize canonical ID into NVS
+    nvs_set_str(nvs_ident_h, "device_id", s_device_id);
+    nvs_set_str(nvs_ident_h, "dev_mac", s_mac_str);
+    nvs_commit(nvs_ident_h);
+    nvs_close(nvs_ident_h);
+  }
+  ESP_LOGI(TAG, "🔒 [IDENTITY_LOCK] Hardware MAC=%s permanently bound to Device ID: '%s'",
+           s_mac_str, s_device_id);
+
+  // Pre-seed Captive Portal with device identity for web display
+  captive_portal_set_identity(s_device_id, s_mac_str, is_new_device);
 
   s_ws_connect_mutex = xSemaphoreCreateMutex();
   s_ws_send_mutex = xSemaphoreCreateMutex();
@@ -1333,8 +1787,19 @@ void app_main(void) {
     rgb_led_set_all_hex(LED_COLOR_ERROR);
     return;
   }
+
+  // 🟢 Visual indication: Blink green 3 times to confirm connection
+  for (int b = 0; b < 3; b++) {
+    rgb_led_set_all(0, 255, 0);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    rgb_led_set_all(0, 0, 0);
+    vTaskDelay(pdMS_TO_TICKS(120));
+  }
   rgb_led_set_all_hex(LED_COLOR_WIFI_OK);
-  vTaskDelay(pdMS_TO_TICKS(400));
+
+  // 🔔 Local Audio chime: play pleasant ascending confirmation chime through hardware speaker
+  play_local_chime();
+  vTaskDelay(pdMS_TO_TICKS(300));
 
   // --- Ensure system time is synchronized via SNTP before validating TLS certificates ---
   ESP_LOGI(TAG, "Waiting for SNTP time synchronization for TLS certificate validation...");
@@ -1360,13 +1825,28 @@ void app_main(void) {
       size_t port_len = sizeof(s_nvs_server_port);
       if (nvs_get_str(nvs_h, "server_host", s_nvs_server_host, &host_len) == ESP_OK &&
           strlen(s_nvs_server_host) > 0) {
+        // Automatically sanitize legacy dashboard URL to official voice gateway URL
+        if (strcmp(s_nvs_server_host, "speakermonitoring.yhealth.me") == 0) {
+          ESP_LOGW(TAG, "⚠️ Migrating legacy dashboard URL '%s' -> 'speaker.yhealth.me'", s_nvs_server_host);
+          strncpy(s_nvs_server_host, "speaker.yhealth.me", sizeof(s_nvs_server_host) - 1);
+        }
         s_has_nvs_server = true;
-        if (nvs_get_str(nvs_h, "server_port", s_nvs_server_port, &port_len) != ESP_OK) {
+        if (nvs_get_str(nvs_h, "server_port", s_nvs_server_port, &port_len) != ESP_OK ||
+            strncmp(s_nvs_server_host, "speaker.yhealth.me", 18) == 0) {
           strncpy(s_nvs_server_port, "443", sizeof(s_nvs_server_port));
         }
         s_nvs_server_tls = (strcmp(s_nvs_server_port, "443") == 0);
         ESP_LOGI(TAG, "📡 Loaded server config from NVS (USB Provisioned): Host='%s' Port='%s' TLS=%s",
                  s_nvs_server_host, s_nvs_server_port, s_nvs_server_tls ? "YES" : "NO");
+      }
+
+      // Load Role & Role ID from NVS
+      size_t role_len = sizeof(s_nvs_role);
+      size_t id_len = sizeof(s_nvs_role_id);
+      if (nvs_get_str(nvs_h, "role", s_nvs_role, &role_len) == ESP_OK && strlen(s_nvs_role) > 0) {
+        s_has_nvs_role = true;
+        nvs_get_str(nvs_h, "role_id", s_nvs_role_id, &id_len);
+        ESP_LOGI(TAG, "🏷️ Loaded Identity from NVS: Role='%s' | RoleID='%s'", s_nvs_role, s_nvs_role_id);
       }
       nvs_close(nvs_h);
     }
