@@ -9,3 +9,5 @@ httpx>=0.27.0
 websockets>=11.0
 miniaudio>=1.59
 redis>=5.0.0
+numpy==1.26.4
+scipy==1.13.1

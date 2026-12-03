@@ -186,7 +186,7 @@ POST_PLAYBACK_MUTE_S = 0.6                                   # ignore mic this l
 
 CACHE_TTL_ROSTER_S = 600
 CACHE_TTL_PERSONA_S = 300
-MAX_TOOL_RECORD_CHARS = int(os.getenv("MAX_TOOL_RECORD_CHARS", "2500"))
+MAX_TOOL_RECORD_CHARS = int(os.getenv("MAX_TOOL_RECORD_CHARS", "4500"))
 API1_REQUEST_TIMEOUT_S = float(os.getenv("API1_REQUEST_TIMEOUT_S", "35.0"))
 API2_REQUEST_TIMEOUT_S = float(os.getenv("API2_REQUEST_TIMEOUT_S", "8.0"))
 API2_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("API2_MAX_ATTEMPTS", "2"))))
@@ -1188,24 +1188,29 @@ def slice_patient_persona(raw_data: dict, max_chars: int = 2500) -> dict:
                 clean_vitals[k] = v.get("value") if isinstance(v, dict) else v
 
     # Direct Blood Pressure Profile
-    bp_prof = p.get("blood_pressure_profile", {}).get("latest_measurement") if isinstance(p.get("blood_pressure_profile"), dict) else {}
+    bp_root = p.get("blood_pressure_profile") if isinstance(p.get("blood_pressure_profile"), dict) else {}
+    bp_prof = bp_root.get("last_valid_reading") or bp_root.get("latest_measurement") or {}
     if isinstance(bp_prof, dict) and bp_prof:
         sys_bp = bp_prof.get("systolic") or bp_prof.get("systolic_bp")
         dia_bp = bp_prof.get("diastolic") or bp_prof.get("diastolic_bp")
         if sys_bp and dia_bp:
-            clean_vitals["blood_pressure"] = f"{sys_bp}/{dia_bp} mmHg"
+            bp_status = f" ({bp_prof.get('status')})" if bp_prof.get("status") else ""
+            clean_vitals["blood_pressure"] = f"{sys_bp}/{dia_bp} mmHg{bp_status}"
 
     # Direct Glucometer Profile
     gluc_prof = p.get("glucometer_profile", {}) if isinstance(p.get("glucometer_profile"), dict) else {}
     if isinstance(gluc_prof, dict) and gluc_prof:
-        latest_g = gluc_prof.get("latest_reading") or gluc_prof.get("latest_measurement")
+        latest_g = gluc_prof.get("last_reading") or gluc_prof.get("latest_reading") or gluc_prof.get("latest_measurement")
         if isinstance(latest_g, dict):
-            gv = latest_g.get("glucose_mg_dl") or latest_g.get("value")
-            meal = latest_g.get("meal_tag") or latest_g.get("type") or ""
+            gv = latest_g.get("value_mgdl") or latest_g.get("glucose_mg_dl") or latest_g.get("value")
+            meal = latest_g.get("slot") or latest_g.get("meal_tag") or latest_g.get("type") or ""
             if gv:
-                clean_vitals["glucometer_glucose"] = f"{gv} mg/dL ({meal})".strip()
+                clean_vitals["glucometer_glucose"] = f"{gv} mg/dL ({meal})".strip() if meal else f"{gv} mg/dL"
         elif gluc_prof.get("fasting_glucose"):
             clean_vitals["fasting_glucose"] = f"{gluc_prof.get('fasting_glucose')} mg/dL"
+        g_avgs = gluc_prof.get("averages_mgdl") if isinstance(gluc_prof.get("averages_mgdl"), dict) else {}
+        if g_avgs.get("all_available"):
+            clean_vitals["glucometer_avg_all_time"] = f"{round(float(g_avgs['all_available']), 1)} mg/dL"
 
     face_scan = p.get("face_scan_profile", {}).get("latest_scan") if isinstance(p.get("face_scan_profile"), dict) else {}
     if isinstance(face_scan, dict) and face_scan:
@@ -1268,12 +1273,22 @@ def slice_patient_persona(raw_data: dict, max_chars: int = 2500) -> dict:
     labs_list = p.get("lab_reports") or p.get("labs") or []
 
     if isinstance(cgm, dict) and cgm:
-        avg_g = cgm.get("average_glucose") or cgm.get("mean_glucose")
+        r7 = cgm.get("rolling_7_day") if isinstance(cgm.get("rolling_7_day"), dict) else {}
+        avg_g = cgm.get("average_glucose") or cgm.get("mean_glucose") or r7.get("average_glucose_mgdl")
         if avg_g:
-            key_labs["cgm_average_glucose"] = avg_g
-        tir = cgm.get("time_in_range_percent") or cgm.get("time_in_range")
-        if tir:
-            key_labs["time_in_range_pct"] = tir
+            key_labs["cgm_average_glucose"] = f"{avg_g} mg/dL"
+        tir = cgm.get("time_in_range_percent") or cgm.get("time_in_range") or r7.get("tir_percent")
+        if tir is not None:
+            key_labs["cgm_tir_raw"] = tir
+        if r7.get("tar_level1_percent") is not None:
+            key_labs["cgm_tar_level1_pct"] = r7.get("tar_level1_percent")
+        if r7.get("tbr_level1_percent") is not None:
+            key_labs["cgm_tbr_level1_pct"] = r7.get("tbr_level1_percent")
+        sensor = cgm.get("active_sensor") if isinstance(cgm.get("active_sensor"), dict) else {}
+        if sensor.get("connection_status"):
+            key_labs["cgm_sensor_status"] = sensor.get("connection_status")
+        if sensor.get("last_reading_mgdl") is not None:
+            key_labs["cgm_last_reading_mgdl"] = sensor.get("last_reading_mgdl")
 
     if isinstance(latest_report, dict) and latest_report:
         if latest_report.get("report_date"):
@@ -1311,13 +1326,30 @@ def slice_patient_persona(raw_data: dict, max_chars: int = 2500) -> dict:
         is_htn = clin_ctx.get("is_hypertensive", False)
         slice_data["confirmed_diagnoses"] = f"None recorded on file (is_diabetic={is_diab}, is_hypertensive={is_htn}). Screening risk is NOT a confirmed diagnosis."
 
+    comorb = clin_ctx.get("comorbidities") or []
+    if isinstance(comorb, list) and any(comorb):
+        slice_data["comorbidities"] = [str(c).strip() for c in comorb[:5] if c]
+
     allergies = clin_ctx.get("allergies_and_restrictions") or p.get("allergies") or p.get("known_allergies") or []
     if allergies and isinstance(allergies, list) and any(allergies):
         slice_data["allergies"] = [str(a).strip() for a in allergies[:5] if a]
     else:
         slice_data["allergies"] = "None recorded"
 
-    # 6. Active Medications
+    symp_prof = p.get("symptoms_profile") if isinstance(p.get("symptoms_profile"), dict) else {}
+    if symp_prof:
+        symp_slice = {}
+        if symp_prof.get("has_active_symptoms") is not None:
+            symp_slice["has_active_symptoms"] = symp_prof.get("has_active_symptoms")
+        latest_sym = symp_prof.get("latest_symptom_log")
+        if isinstance(latest_sym, dict) and latest_sym:
+            symp_slice["latest_symptom_log"] = {
+                k: latest_sym[k] for k in ("symptoms", "severity", "notes", "logged_at") if latest_sym.get(k) not in (None, "")
+            }
+        if symp_slice:
+            slice_data["symptoms"] = symp_slice
+
+    # 6. Active Medications & Adherence
     meds_prof = p.get("medications_profile") or {}
     active_meds = meds_prof.get("active_medications") if isinstance(meds_prof, dict) else None
     active_meds = active_meds or p.get("medications") or p.get("current_medications") or []
@@ -1337,8 +1369,18 @@ def slice_patient_persona(raw_data: dict, max_chars: int = 2500) -> dict:
             slice_data["active_medications"] = "None recorded"
     else:
         slice_data["active_medications"] = "None recorded"
+    if isinstance(meds_prof, dict):
+        adh = meds_prof.get("adherence_all_time")
+        if isinstance(adh, dict) and adh:
+            slice_data["medication_adherence"] = adh
+        inact = meds_prof.get("inactive_medications")
+        if isinstance(inact, list) and inact:
+            slice_data["inactive_medications"] = [
+                f"{m.get('name', 'Medication')} ({m.get('reason_inactive', 'inactive')})"
+                for m in inact[:4] if isinstance(m, dict) and m.get("name")
+            ]
 
-    # 7. Care Program & Doctor
+    # 7. Care Program, Doctor & Instructions
     care = p.get("care_team") if isinstance(p.get("care_team"), dict) else {}
     prog = care.get("current_program") if isinstance(care, dict) else {}
     if isinstance(prog, dict) and prog.get("program_name"):
@@ -1346,6 +1388,16 @@ def slice_patient_persona(raw_data: dict, max_chars: int = 2500) -> dict:
     doc = care.get("assigned_doctor") if isinstance(care, dict) else {}
     if isinstance(doc, dict) and doc.get("name"):
         slice_data["assigned_doctor"] = doc.get("name")
+    doc_instr = care.get("doctor_instructions") if isinstance(care, dict) else None
+    if isinstance(doc_instr, list) and doc_instr:
+        latest_instr = doc_instr[0].get("instruction") if isinstance(doc_instr[0], dict) else str(doc_instr[0])
+        if latest_instr:
+            slice_data["latest_doctor_instruction"] = str(latest_instr)[:200]
+    cons_hist = care.get("consultation_history") if isinstance(care, dict) else None
+    if isinstance(cons_hist, dict) and cons_hist:
+        slice_data["consultations"] = {
+            k: cons_hist[k] for k in ("total_count", "pending_count", "completed_count") if cons_hist.get(k) is not None
+        }
 
     # 8. Emergency Flags
     meta = p.get("_meta") if isinstance(p.get("_meta"), dict) else {}
@@ -1359,9 +1411,52 @@ def slice_patient_persona(raw_data: dict, max_chars: int = 2500) -> dict:
     if summary_note:
         slice_data["clinical_summary"] = str(summary_note)[:300].strip()
 
+    # 10. Nutrition & Last Logged Meal
+    nut_prof = p.get("nutrition_profile") if isinstance(p.get("nutrition_profile"), dict) else {}
+    if nut_prof:
+        nut_slice = {}
+        if nut_prof.get("total_food_logs") is not None:
+            nut_slice["total_food_logs"] = nut_prof.get("total_food_logs")
+        last_meal = nut_prof.get("last_logged_meal")
+        if isinstance(last_meal, dict) and last_meal:
+            meal_out = {
+                k: last_meal[k]
+                for k in ("meal_type", "meal_name", "logged_at", "quality_score")
+                if last_meal.get(k) is not None
+            }
+            if isinstance(last_meal.get("macronutrients"), dict) and last_meal["macronutrients"]:
+                meal_out["macronutrients"] = last_meal["macronutrients"]
+            if isinstance(last_meal.get("glycemic_metrics"), dict) and last_meal["glycemic_metrics"]:
+                meal_out["glycemic_metrics"] = last_meal["glycemic_metrics"]
+            if meal_out:
+                nut_slice["last_logged_meal"] = meal_out
+        avg_7d = nut_prof.get("rolling_7_day_averages")
+        if isinstance(avg_7d, dict) and avg_7d:
+            nut_slice["rolling_7_day_averages"] = {
+                k: v for k, v in avg_7d.items() if v is not None
+            }
+        if nut_slice:
+            slice_data["nutrition"] = nut_slice
+
+    # 11. Activity Profile
+    act_prof = p.get("activity_profile") if isinstance(p.get("activity_profile"), dict) else {}
+    if act_prof:
+        act_slice = {}
+        latest_act = act_prof.get("latest_activity")
+        if isinstance(latest_act, dict) and latest_act:
+            act_slice["latest_activity"] = {
+                k: latest_act[k]
+                for k in ("steps", "total_calories", "sleep_minutes", "activity_name", "source")
+                if latest_act.get(k) is not None
+            }
+        if act_prof.get("total_activity_logs") is not None:
+            act_slice["total_activity_logs"] = act_prof.get("total_activity_logs")
+        if act_slice:
+            slice_data["activity"] = act_slice
+
     serialized = json.dumps(slice_data, ensure_ascii=False)
     if len(serialized) > max_chars:
-        return summarize_persona_for_tool_response(slice_data)
+        return summarize_persona_for_tool_response(p)
 
     return slice_data if slice_data else clean_persona_dict(p)
 
@@ -1417,12 +1512,24 @@ def summarize_persona_for_tool_response(raw_data: dict) -> dict:
         summary["medications"] = meds[:5] if isinstance(meds, list) else str(meds)[:200]
     if narrative:
         summary["summary_notes"] = narrative
+    nut_prof = p.get("nutrition_profile") or p.get("nutrition")
+    if isinstance(nut_prof, dict) and nut_prof:
+        last_meal = nut_prof.get("last_logged_meal")
+        if isinstance(last_meal, dict) and last_meal:
+            summary["last_logged_meal"] = {
+                k: last_meal[k]
+                for k in ("meal_type", "meal_name", "logged_at", "macronutrients", "glycemic_metrics", "quality_score")
+                if last_meal.get(k) is not None
+            }
     return summary if summary else clean_persona_dict(p)
 
 
+from persona import build_persona_context
+
 def build_tool_patient_data(p_data: dict) -> dict:
-    """Persona Slicing: Return compact clinical context (saving 80-90% input tokens)."""
-    return slice_patient_persona(p_data, max_chars=MAX_TOOL_RECORD_CHARS)
+    """Return a compact, lossless clinical dossier covering all 13 API 2 persona sections."""
+    dossier = build_persona_context(p_data)
+    return dossier if dossier else slice_patient_persona(p_data, max_chars=MAX_TOOL_RECORD_CHARS)
 
 
 # ==========================================================
@@ -3064,10 +3171,19 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
             if meds:
                 med_items = [m.get("name") or m.get("medication_name") or str(m) for m in meds[:5] if isinstance(m, (dict, str))]
                 meds_text = ", ".join(med_items)
-            # Include full live persona context (without _meta noise) so Gemini never invents or uses stale values
-            trimmed_p = {k: v for k, v in p_obj.items() if k != "_meta" and v is not None}
-            full_persona_json = json.dumps(trimmed_p, ensure_ascii=False)[:3500]
+            # Pass the entire cleaned API 2 persona so no field (meals, labs, BP, glucometer, CGM, activity, etc.) is ever omitted
+            full_clean_p = build_tool_patient_data(patient_persona_data)
+            full_persona_json = json.dumps(full_clean_p, ensure_ascii=False)
             vitals_text = f"Live Persona Loaded (use exact values from LIVE_PATIENT_RECORD below; never invent HbA1c or blood sugar if absent)"
+            # Invalidate stale Gemini session resume handle whenever LIVE_PATIENT_RECORD changes
+            import hashlib
+            persona_hash = hashlib.md5(full_persona_json.encode("utf-8")).hexdigest()[:12]
+            prev_persona_hash = await get_conversation_state(doctor_id, connection_id, "patient_persona_hash")
+            if prev_persona_hash != persona_hash:
+                if saved_resume_handle:
+                    logger.info(f"🔄 [Patient Mode] Persona changed ({prev_persona_hash} -> {persona_hash}); starting fresh Gemini session")
+                resume = {"handle": None}
+                await set_conversation_state(doctor_id, connection_id, "patient_persona_hash", persona_hash, 1800)
 
         # Patient Companion Prompt (Only end_conversation tool allowed; strict privacy for clinical tools)
         tools = [types.Tool(function_declarations=[
@@ -3091,7 +3207,7 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
             f"1. Greet {patient_name} warmly and politely in ONE short sentence when they first say hello, and answer only what they ask.\n"
             f"2. Keep spoken replies concise, empathetic, and natural (1–2 sentences max).\n"
             f"3. NEVER repeat medication reminders, previous advice, or greetings unprompted—only discuss medications if {patient_name} specifically asks about them.\n"
-            f"4. If {patient_name} reports severe chest pain, extreme breathlessness, or dizziness, advise them calmly but clearly to contact their doctor or seek emergency care right away.\n"
+            f"4. If {patient_name} reports severe chest pain, extreme breathlessness, or dizziness, advise them calmly but clearly to contact their doctor or seek emergency care right away. For normal health queries, NEVER say 'this is not medical advice', 'consult a healthcare professional', or 'see a doctor'—answer directly using their LIVE_PATIENT_RECORD.\n"
             f"5. SILENCE, CROWD & NO SELF-REPETITION (CONFERENCE-SAFE): Stay completely silent unless {patient_name} directly asks you a clear health question. If you hear side conversations, people talking to each other, background chatter, or incomplete noise fragments, stay 100% silent—do NOT interrupt, say 'I didn't hear you', or repeat previous answers.\n"
             f"6. SIGN-OFF: When {patient_name} says goodbye, bye, stop, or go to sleep, call end_conversation immediately and give a brief warm goodbye."
         )
