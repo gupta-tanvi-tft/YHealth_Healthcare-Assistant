@@ -251,9 +251,9 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
     // DETECTOR B: "HELLO ASSISTANT" ("HELLO" / "HEY" -> "ASSISTANT")
     // -------------------------------------------------------------
     // Stage 1: "HELLO" / "HEY" -> Mid/Low vowel formant concentration (voiced, low ZCR)
-    if (((det_mid + det_low) >= 20.0f && (snr_mid + snr_low) >= 2.8f) && 
+    if (((det_mid + det_low) >= 22.0f && (snr_mid + snr_low) >= 3.2f) && 
         (energy_mid + energy_low) > 1.25f * energy_sib && 
-        raw_rms >= 30.0f && zcr < 65) {
+        raw_rms >= 42.0f && zcr < 65) {
         s_ha.hello_confirmed = true;
         s_ha.last_hello_ms = now;
     }
@@ -262,7 +262,7 @@ bool wakeword_feed_samples(const int16_t *samples, size_t count, wakeword_result
     if (s_ha.hello_confirmed) {
         int64_t delta_ha = now - s_ha.last_hello_ms;
         if (delta_ha >= 90 && delta_ha <= 1200) {
-            bool sibilant_burst = (det_sib >= 15.0f && energy_sib > 1.20f * energy_low && raw_rms >= 25.0f) || (zcr >= 85 && raw_rms >= 28.0f);
+            bool sibilant_burst = (det_sib >= 18.0f && energy_sib > 1.25f * energy_low && raw_rms >= 36.0f) || (zcr >= 90 && raw_rms >= 38.0f);
             if (sibilant_burst) {
                 out_result->detected = true;
                 out_result->confidence = 0.96f;

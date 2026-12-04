@@ -25,6 +25,7 @@
 #include <time.h>
 #include "esp_sntp.h"
 #include "cJSON.h"
+#include "ima_adpcm.h"
 
 static const char *TAG = "GEMINI_ASSISTANT";
 
@@ -123,6 +124,8 @@ static char s_device_id[32] = "SPK-000001"; // Progressive device identifier (e.
 static char s_mac_str[24] = "00:00:00:00:00:00"; // Hardware Wi-Fi STA MAC
 static bool s_device_lookup_done = false;
 static volatile bool s_session_ready = false; // YSpeak Protocol session_ready gate
+static volatile bool s_use_adpcm = false;     // Negotiated via session_ready ("codec":"adpcm")
+static adpcm_state_t s_mic_adpcm_state = {0, 0};
 
 // odd-byte carry so the PCM stream always stays 16-bit aligned
 static uint8_t s_odd_byte = 0;
@@ -516,6 +519,9 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
   case WEBSOCKET_EVENT_CONNECTED:
     s_ws_connected = true;
     s_session_ready = false;
+    s_use_adpcm = false;
+    s_mic_adpcm_state.valprev = 0;
+    s_mic_adpcm_state.index = 0;
     s_ws_connected_ms = now_ms();
     s_has_odd_byte = false;
     ESP_LOGI(TAG, "⚡ Persistent WebSocket connected to relay server");
@@ -530,6 +536,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
       ESP_LOGW(TAG, "⚡ WebSocket disconnected");
     s_ws_connected = false;
     s_session_ready = false;
+    s_use_adpcm = false;
     if (s_conv_state != CONV_STATE_STANDBY) {
       // Server-side conversation context is gone; start clean on next voice
       // activity.
@@ -556,7 +563,11 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
       }
       if (payload_contains(data->data_ptr, data->data_len, "session_ready")) {
         s_session_ready = true;
-        ESP_LOGI(TAG, "🔓 [YSPEAK_GATE] Received session_ready from gateway! Mic audio streaming unlocked.");
+        s_use_adpcm = payload_contains(data->data_ptr, data->data_len, "\"adpcm\"");
+        s_mic_adpcm_state.valprev = 0;
+        s_mic_adpcm_state.index = 0;
+        ESP_LOGI(TAG, "🔓 [YSPEAK_GATE] Received session_ready (codec=%s)! Mic audio streaming unlocked.",
+                 s_use_adpcm ? "IMA-ADPCM" : "PCM");
       }
       if (payload_contains(data->data_ptr, data->data_len,
                            "status_audio_end")) {
@@ -599,7 +610,21 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
       // not reset the THINKING-state timeout — if the ring overflows and audio
       // keeps arriving, the device would stay stuck in THINKING forever.
       // s_last_speech_time_ms is owned by the mic / utterance path only.
-      enqueue_audio((const uint8_t *)data->data_ptr, (size_t)data->data_len);
+      if (s_use_adpcm && data->data_len > 4) {
+        static int16_t s_adpcm_rx_pcm[4096];
+        size_t max_in = (sizeof(s_adpcm_rx_pcm) / sizeof(int16_t)) / 2 + 4;
+        if ((size_t)data->data_len <= max_in) {
+          size_t n_samp = adpcm_decode_packet((const uint8_t *)data->data_ptr,
+                                              (size_t)data->data_len, s_adpcm_rx_pcm);
+          if (n_samp > 0) {
+            enqueue_audio((const uint8_t *)s_adpcm_rx_pcm, n_samp * sizeof(int16_t));
+          }
+        } else {
+          ESP_LOGW(TAG, "ADPCM RX packet too large (%d bytes); dropping", data->data_len);
+        }
+      } else {
+        enqueue_audio((const uint8_t *)data->data_ptr, (size_t)data->data_len);
+      }
     }
     break;
   }
@@ -828,13 +853,13 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
   const char *eff_role_id = (s_has_nvs_role && strlen(s_nvs_role_id) > 0) ? s_nvs_role_id : s_device_id;
 
   if (eff_tls || strcmp(eff_port, "443") == 0) {
-    snprintf(ws_url, sizeof(ws_url), "wss://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s",
+    snprintf(ws_url, sizeof(ws_url), "wss://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm",
              eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
   } else if (strlen(eff_port) == 0 || strcmp(eff_port, "80") == 0) {
-    snprintf(ws_url, sizeof(ws_url), "ws://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s",
+    snprintf(ws_url, sizeof(ws_url), "ws://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm",
              eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
   } else {
-    snprintf(ws_url, sizeof(ws_url), "ws://%s:%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s",
+    snprintf(ws_url, sizeof(ws_url), "ws://%s:%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm",
              eff_host, eff_port, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
   }
 
@@ -906,6 +931,16 @@ static int safe_ws_send_bin(const char *data, int len, TickType_t timeout) {
   }
   xSemaphoreGive(s_ws_send_mutex);
   return ret;
+}
+
+static int send_mic_audio_chunk(const void *pcm_data, size_t pcm_bytes, TickType_t timeout) {
+  if (s_use_adpcm && pcm_bytes >= 4 && (pcm_bytes % 4 == 0) && pcm_bytes <= 4096) {
+    uint8_t adpcm_buf[4 + 2048];
+    size_t n_samples = pcm_bytes / sizeof(int16_t);
+    size_t pkt_len = adpcm_encode_packet((const int16_t *)pcm_data, n_samples, adpcm_buf, &s_mic_adpcm_state);
+    return safe_ws_send_bin((const char *)adpcm_buf, (int)pkt_len, timeout);
+  }
+  return safe_ws_send_bin((const char *)pcm_data, (int)pcm_bytes, timeout);
 }
 
 static void maybe_send_pending_interrupt(void) {
@@ -1145,6 +1180,12 @@ static void continuous_mic_stream_task(void *pvParameters) {
         wake_hits = 0;
         continue; // Button-locked sleep ignores all mic/crowd noise until button is pressed again
       }
+      if (s_sleep_countdown_active && strstr(s_sleep_countdown_reason, "goodbye") != NULL) {
+        wakeword_reset();
+        wake_hits = 0;
+        continue; // Do not let goodbye echo/ambient noise cancel an explicit goodbye sleep countdown
+      }
+
       wakeword_result_t ww_res;
       bool ww_hit = wakeword_feed_samples(chunk_mono, chunk_samples, &ww_res);
       if (ww_hit) {
@@ -1175,6 +1216,12 @@ static void continuous_mic_stream_task(void *pvParameters) {
         continue;
       }
 
+      if (s_sleep_countdown_active && strstr(s_sleep_countdown_reason, "goodbye") != NULL) {
+        wakeword_reset();
+        wake_hits = 0;
+        continue; // Do not let goodbye echo/ambient noise cancel an explicit goodbye sleep countdown
+      }
+
       wakeword_result_t ww_res;
       bool ww_hit = wakeword_feed_samples(chunk_mono, chunk_samples, &ww_res);
       if (ww_hit) {
@@ -1200,11 +1247,11 @@ static void continuous_mic_stream_task(void *pvParameters) {
         update_led_state(CONV_STATE_LISTENING);
         if (pre_chunks > 0) {
           int off = (2 - pre_chunks) * chunk_samples;
-          safe_ws_send_bin((const char *)(preroll + off),
-                           pre_chunks * CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000));
+          send_mic_audio_chunk(preroll + off,
+                               pre_chunks * CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000));
         }
-        safe_ws_send_bin((const char *)chunk_mono,
-                         CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000));
+        send_mic_audio_chunk(chunk_mono,
+                             CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000));
         speech_accum_ms = chunk_duration_ms * WAKE_CONFIRM_CHUNKS;
         silence_accum_ms = 0;
         pre_chunks = wake_hits = 0;
@@ -1242,14 +1289,14 @@ static void continuous_mic_stream_task(void *pvParameters) {
           }
           if (preconn_count > 0) {
             for (int p = 0; p < preconn_count; p++) {
-              safe_ws_send_bin((const char *)preconn_buf[p],
-                               CHUNK_MONO_BYTES, pdMS_TO_TICKS(500));
+              send_mic_audio_chunk(preconn_buf[p],
+                                   CHUNK_MONO_BYTES, pdMS_TO_TICKS(500));
             }
             ESP_LOGI(TAG, "📤 Flushed %d buffered speech chunks post-connect", preconn_count);
             preconn_count = 0;
           }
-          if (safe_ws_send_bin((const char *)chunk_mono,
-                               CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000)) < 0) {
+          if (send_mic_audio_chunk(chunk_mono,
+                                   CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000)) < 0) {
             ESP_LOGW(TAG, "Failed to stream PCM frame!");
           }
         } else {
@@ -1304,8 +1351,8 @@ static void continuous_mic_stream_task(void *pvParameters) {
         speech_accum_ms = chunk_duration_ms;
         silence_accum_ms = 0;
         update_led_state(CONV_STATE_LISTENING);
-        if (ws_ready() && safe_ws_send_bin((const char *)chunk_mono,
-                                           CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000)) < 0)
+        if (ws_ready() && send_mic_audio_chunk(chunk_mono,
+                                               CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000)) < 0)
           ESP_LOGW(TAG, "Failed to stream PCM frame!");
         continue;
       }
@@ -1509,6 +1556,28 @@ static void usb_serial_listener_task(void *pvParameters) {
             nvs_close(nvs_h);
             printf("\r\nOK:SERVER_SAVED:HOST=%s:PORT=%s\r\n", host, port);
             fflush(stdout);
+          } else {
+            printf("\r\nERR:NVS_OPEN_FAILED\r\n");
+            fflush(stdout);
+          }
+        }
+      } else if (strncmp(line, "SET_ID:", 7) == 0) {
+        // Format: SET_ID:<device_id> (e.g., SET_ID:SPK-000001)
+        char new_id[32] = {0};
+        if (sscanf(line + 7, "%31[^\r\n]", new_id) == 1 && strlen(new_id) > 0) {
+          unsigned long id_num = 0;
+          if (sscanf(new_id, "SPK-%lu", &id_num) == 1 || sscanf(new_id, "spk-%lu", &id_num) == 1) {
+            snprintf(new_id, sizeof(new_id), "SPK-%06lu", id_num);
+          }
+          nvs_handle_t nvs_h;
+          if (nvs_open("storage", NVS_READWRITE, &nvs_h) == ESP_OK) {
+            nvs_set_str(nvs_h, "device_id", new_id);
+            nvs_commit(nvs_h);
+            nvs_close(nvs_h);
+            printf("\r\nOK:DEVICE_ID_SAVED:ID=%s\r\n", new_id);
+            fflush(stdout);
+            vTaskDelay(pdMS_TO_TICKS(300));
+            esp_restart();
           } else {
             printf("\r\nERR:NVS_OPEN_FAILED\r\n");
             fflush(stdout);

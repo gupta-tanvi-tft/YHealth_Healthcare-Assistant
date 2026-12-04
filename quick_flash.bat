@@ -34,7 +34,7 @@ echo [INFO] Using Python: %PYTHON_EXE%
 echo [INFO] Scanning for connected ESP32-S3 speaker...
 
 set COM_PORT=
-for /f "tokens=*" %%i in ('"%PYTHON_EXE%" -c "import serial.tools.list_ports as lp; ports = list(lp.comports()); print(ports[0].device if ports else '')" 2^>nul') do set COM_PORT=%%i
+for /f "usebackq tokens=*" %%i in (`"%PYTHON_EXE%" -c "import serial.tools.list_ports as lp; ports = list(lp.comports()); print(ports[0].device if ports else '')" 2^>nul`) do set COM_PORT=%%i
 
 if "%COM_PORT%"=="" (
     echo.

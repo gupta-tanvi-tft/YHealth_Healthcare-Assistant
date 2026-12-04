@@ -1581,7 +1581,7 @@ def build_doctor_agent_prompt(
 
     # Dynamic salutation based on doctor name (e.g. Dr. Samarth Gupta -> Dr. Gupta or Dr. Samarth Gupta)
     clean_doc_name = (doctor_name or "Doctor").strip()
-    if clean_doc_name.lower().startswith("dr.") or clean_doc_name.lower().startswith("dr "):
+    if clean_doc_name.lower() == "doctor" or clean_doc_name.lower().startswith("dr.") or clean_doc_name.lower().startswith("dr "):
         salutation = clean_doc_name
     else:
         salutation = f"Dr. {clean_doc_name}"
@@ -1679,7 +1679,7 @@ def build_doctor_agent_prompt(
         "STRICTLY FORBIDDEN: NEVER EVER say 'refer to a healthcare professional', 'consult a healthcare professional', 'consult a doctor', 'consult a physician', 'consult a specialist', 'please consult', 'seek medical advice', 'talk to your doctor', 'advise you to consult', or 'this is not medical advice'. Under NO circumstances should you ever give consumer disclaimers or tell the doctor to refer or consult anyone. You are speaking directly to {salutation} himself; provide direct clinical findings, numbers, and facts only.\n"
         "5. CRITICAL VALUES: If glucose <54 or >350 mg/dL, systolic BP >180, or diastolic BP >120, state the critical metric first in a clear, calm tone.\n"
         "6. MEDICAL SECURITY: Restricted to clinical care and workflow. Refuse non-medical topics: '{salutation}, I am strictly restricted to clinical patient care.'\n"
-        "7. VOICE CADENCE, INDIAN ACCENT, GENDER & EMOTIONAL MODULATION: Speak as a warm, polite, professional yet sweet Indian female assistant (educated urban Indian English pronunciation, rhythm, and gentle intonation—NOT American or British). Sense the doctor's tone and emotion and modulate your voice naturally—calm and attentive during busy OPD queries, gentle and reassuring on critical values, and warm in greetings. Use natural human pauses (commas) and everyday contractions ('I'm', 'let's', 'they're'). NEVER use overly casual slang like 'Sab khairiyat' or 'Kya haal'; keep Hinglish respectful and polished ('Ji Doctor', 'Kaise hain aap?'). Always match gender and pronouns accurately from the doctor/patient record (he/him vs she/her; 'unko'/'unke', 'kaise'/'kaisi', respectful 'aap'). Translate phonetic terms ('hba1c' -> HbA1c, 'bp' -> Blood Pressure). Never spell raw URLs or IDs.\n\n"
+        "7. VOICE CADENCE, INDIAN ACCENT, GENDER & EMOTIONAL MODULATION: Speak as a warm, polite, expressive, human-sounding Indian female assistant—never robotic, flat, or monotone. When speaking English, ALWAYS use an authentic, educated urban Indian English accent (`en-IN`: natural Indian rhythm, soft Indian consonants, warm Indian vowel tones—NEVER American or British), while seamlessly mirroring ANY other Indian regional or global language the doctor speaks. Use natural human conversational flow: gentle pauses (commas), everyday contractions ('I'm', 'you're', 'let's', 'it's'), and subtle warmth—calm and attentive during busy OPD queries, gentle and reassuring on critical values, and cheerful in greetings. NEVER use overly casual slang like 'Sab khairiyat' or 'Kya haal'; keep Hinglish respectful and polished ('Ji Doctor', 'Kaise hain aap?'). Always match gender and pronouns accurately from the doctor/patient record (he/him vs she/her; 'unko'/'unke', 'kaise'/'kaisi', respectful 'aap'). Translate phonetic terms ('hba1c' -> HbA1c, 'bp' -> Blood Pressure). Never spell raw URLs or IDs.\n\n"
         "WORKFLOW & TOOLS:\n"
         f"- GREETING: On wake word or initial session greeting, greet in 1 short sentence without language prefixes (e.g. 'Good {tod}, {salutation}. Which patient would you like to start with?' or in Hinglish: 'Namaste {salutation}, aaj kis patient se start karna hai?'). NEVER use 'mariz' and never output language labels like 'English:' or 'Hindi:'.\n"
         f"- ACTIVE PATIENT RESUMPTION: If a patient record is already active and the user says 'Hello', checks in, or resumes speaking, DO NOT repeat the formal time-of-day greeting. Instead reply: 'Yes {salutation}, how can I help with the patient?' (or 'Ji {salutation}, patient ke bare mein kya janna chahte hain?').\n"
@@ -1693,7 +1693,7 @@ def build_doctor_agent_prompt(
         "- SILENCE, CROWD & LISTENING CADENCE (CONFERENCE-SAFE): Stay quietly in listening mode whenever the doctor is silent, thinking, pausing, or when background people/crowd are talking to each other. NEVER say 'I could not hear', 'Maaf kijiye', 'Sun nahi paaya', or ask to repeat during silence, side conversations, or ambient noise. ONLY speak when a clear clinical question or patient request is directly addressed to you.\n"
         "- SIGN-OFF: When the user says goodbye or wants to conclude/end the session (e.g. 'goodbye', 'bye', 'see you', 'see you later', 'stop', 'go to sleep', 'thank you bye'), call end_conversation immediately, give one brief warm sign-off (e.g. 'Goodbye Doctor, have a great day!') and stop.\n\n"
         "DOCTOR CONTEXT & REAL-TIME CLOCK:\n"
-        f"Name: Dr. {doctor_name}\n"
+        f"Name: {salutation}\n"
         f"Specialization: {specialization}\n"
         f"Clinic: {clinic_name}\n"
         f"Date: {consultation_date} ({day_of_week})\n"
@@ -3012,8 +3012,12 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
     if not device_id:
         device_id = "SPK-01"
 
-    # Also extract hardware MAC if sent separately
+    # Also extract hardware MAC & negotiated audio codec if sent
     query_mac = (websocket.query_params.get("mac") or "").strip().lower()
+    use_adpcm = (websocket.query_params.get("codec") or "pcm").strip().lower() == "adpcm"
+    if use_adpcm:
+        import audioop
+        logger.info(f"🗜️ [Audio Codec] Device '{device_id}' requested IMA-ADPCM (4x compression)")
 
 
     # --- 2. SINGLE SESSION PER DEVICE ENFORCEMENT (Section 7.1.3) ---
@@ -3242,11 +3246,17 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
         logger.info(f"🛡️ [Voice Biometrics Active] Hardware Gatekeeper locked: Device {bound_dev} -> Physician {bound_doc} (F0: {enrolled_doctor_voiceprint.get('f0_pitch')} Hz)")
 
     def make_config(use_advanced: bool):
+        speech_lang = (os.getenv("GEMINI_SPEECH_LANG", "en-IN") or "").strip()
+        speech_cfg_kwargs = dict(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+            )
+        )
+        if speech_lang:
+            speech_cfg_kwargs["language_code"] = speech_lang
         kwargs = dict(
             response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name))),
+            speech_config=types.SpeechConfig(**speech_cfg_kwargs),
             system_instruction=types.Content(parts=[types.Part.from_text(text=system_prompt)]),
             tools=tools,
             realtime_input_config=types.RealtimeInputConfig(
@@ -3322,15 +3332,24 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
             esp["alive"] = False
             return False
 
+    adpcm_tx_state = [(0, 0)]
+
     async def send_pcm_paced(pcm: bytes) -> bool:
-        """Send small, paced PCM frames so a slow speaker never loses words."""
+        """Send small, paced PCM (or IMA-ADPCM) frames so a slow speaker never loses words."""
         for offset in range(0, len(pcm), AUDIO_WS_CHUNK_BYTES):
             if S["suppress_output"]:
                 return False
             chunk = pcm[offset:offset + AUDIO_WS_CHUNK_BYTES]
             now = loop.time()
             S["play_end"] = max(S["play_end"], now) + len(chunk) / BYTES_PER_SEC_OUT
-            if not await ws_send_bytes(chunk):
+            if use_adpcm and len(chunk) >= 4:
+                enc_in = chunk if (len(chunk) % 4 == 0) else (chunk + b"\x00" * (4 - (len(chunk) % 4)))
+                pred, idx = adpcm_tx_state[0]
+                adpcm_bytes, adpcm_tx_state[0] = audioop.lin2adpcm(enc_in, 2, (pred, idx))
+                payload = struct.pack("<hBB", pred, idx, 0) + adpcm_bytes
+            else:
+                payload = chunk
+            if not await ws_send_bytes(payload):
                 return False
             lead = S["play_end"] - loop.time()
             if lead > MAX_LEAD_S:
@@ -3350,14 +3369,15 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
         u_lower = user_text.lower()
 
         doc_last = doc_display_name.split()[-1] if (role == "doctor" and doc_display_name) else "Doctor"
+        doc_salutation = doc_last if doc_last.lower() in ("doctor", "dr", "dr.") else f"Dr. {doc_last}"
 
         # 1. Greetings
         if any(w in u_lower for w in ["hello", "hey", "can you hear", "good morning", "good afternoon", "namaste", "hi"]):
-            reply = f"Good {part_of_day()}, Dr. {doc_last}. I can hear you clearly. Which patient would you like to discuss today?"
+            reply = f"Good {part_of_day()}, {doc_salutation}. I can hear you clearly. Which patient would you like to discuss today?"
 
         # 2. Hindi / Language switches
         elif any(w in u_lower for w in ["hindi", "हिन्दी", "हिंदी", "chal nahi", "chal raha"]):
-            reply = f"Ji Dr. {doc_last}, main sun raha hoon. Aap kis patient ki report dekhna chahte hain?"
+            reply = f"Ji {doc_salutation}, main sun rahi hoon. Aap kis patient ki report dekhna chahte hain?"
 
         # 3. Roster query
         elif any(w in u_lower for w in ["roster", "patients today", "who is on my roster", "patient list"]):
@@ -3466,7 +3486,11 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
 
                 if message.get("bytes"):
                     data = message["bytes"]
-                    pcm = data[44:] if data.startswith(b"RIFF") else data
+                    if use_adpcm and len(data) > 4:
+                        pred, idx, _ = struct.unpack("<hBB", data[:4])
+                        pcm, _ = audioop.adpcm2lin(data[4:], 2, (pred, idx))
+                    else:
+                        pcm = data[44:] if data.startswith(b"RIFF") else data
                     if pcm:
                         rms = compute_pcm16_rms(pcm)
                         if not streaming and rms < noise_floor:
@@ -3685,7 +3709,8 @@ async def websocket_live_stream(websocket: WebSocket, session_id: str = "default
                         "type": "session_ready",
                         "session_id": connection_id,
                         "config_version": 7,
-                        "max_session_s": 900
+                        "max_session_s": 900,
+                        "codec": "adpcm" if use_adpcm else "pcm",
                     }
                     await ws_send_json(session_ready_frame)
                     logger.info("🎯 [YSpeak Handshake] Sent session_ready gate to speaker %s", connection_label)
