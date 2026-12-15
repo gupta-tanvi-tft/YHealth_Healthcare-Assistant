@@ -1,3 +1,15 @@
+// ============================================================================
+// captive_portal.c — Phone Wi-Fi Setup Hotspot ("YHealth-Setup-XXXX")
+// ============================================================================
+// When the speaker cannot reach any saved Wi-Fi, it turns into an open Wi-Fi
+// hotspot at IP 192.168.4.1 so a user can configure Wi-Fi from their phone:
+//   1. DNS Server (UDP port 53): tricks the phone into thinking EVERY website
+//      is at 192.168.4.1, which triggers the phone's "Sign in to Wi-Fi" popup.
+//   2. HTTP Server (TCP port 80): serves the setup webpage (/), scans nearby
+//      2.4 GHz Wi-Fi networks (/scan), and saves chosen credentials to NVS
+//      flash (/save) before rebooting the speaker.
+// ============================================================================
+
 #include "captive_portal.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -18,16 +30,18 @@
 
 static const char *TAG = "captive_portal";
 
-static httpd_handle_t s_http_server = NULL;
-static TaskHandle_t s_dns_task_handle = NULL;
-static bool s_is_active = false;
-static esp_netif_t *s_ap_netif = NULL;
-static char s_ap_ssid[33] = {0};
+static httpd_handle_t s_http_server = NULL;  // Web server handle
+static TaskHandle_t s_dns_task_handle = NULL; // Background DNS hijack task
+static bool s_is_active = false;              // True while setup portal is live
+static esp_netif_t *s_ap_netif = NULL;        // SoftAP network interface
+static char s_ap_ssid[33] = {0};              // Broadcasted hotspot name
 
+// Device identity displayed at the top of the setup webpage
 static char s_portal_device_id[32] = "SPK-000001";
 static char s_portal_mac_address[24] = "00:00:00:00:00:00";
 static bool s_portal_is_new_device = false;
 
+// Store device ID, MAC, and NVS registration status so the web UI can display them
 void captive_portal_set_identity(const char *device_id, const char *mac_address, bool is_new_device) {
   if (device_id && strlen(device_id) > 0) {
     strncpy(s_portal_device_id, device_id, sizeof(s_portal_device_id) - 1);

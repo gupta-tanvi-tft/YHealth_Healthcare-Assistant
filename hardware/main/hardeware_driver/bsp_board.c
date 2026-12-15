@@ -1,3 +1,13 @@
+// ============================================================================
+// bsp_board.c — Board Support Package (Audio Codecs, I2S, I2C, Buttons)
+// ============================================================================
+// Sets up all audio and control hardware on the Waveshare ESP32-S3-AUDIO board:
+//   - I2C bus: configures chips and reads buttons (TCA9555 GPIO expander)
+//   - ES7210 ADC: captures microphone audio (16 kHz)
+//   - ES8311 DAC: plays speaker audio (16 kHz)
+//   - TCA9555 Port 1 Pin 0: switches the speaker power amplifier ON
+// ============================================================================
+
 #include "bsp_board.h"
 
 #include "driver/gpio.h"
@@ -8,33 +18,38 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define ADC_I2S_CHANNEL 4
+#define ADC_I2S_CHANNEL 4 // ES7210 hardware provides 4 TDM/I2S slots
 
 static const char *TAG = "bsp_board";
 static int s_play_sample_rate = 16000;
-static int s_play_channel_format = 1;
-static int s_bits_per_chan = 16;
+static int s_play_channel_format = 1; // 1 = Mono
+static int s_bits_per_chan = 16;      // 16-bit PCM samples
 
+// I2S DMA channel handles (TX = speaker out, RX = mic in)
 static i2s_chan_handle_t tx_handle = NULL;
 static i2s_chan_handle_t rx_handle = NULL;
 
+// Codec handles for microphone recording (ES7210)
 static const audio_codec_data_if_t *record_data_if = NULL;
 static const audio_codec_ctrl_if_t *record_ctrl_if = NULL;
 static const audio_codec_if_t *record_codec_if = NULL;
 static esp_codec_dev_handle_t record_dev = NULL;
 
+// Codec handles for speaker playback (ES8311)
 static const audio_codec_data_if_t *play_data_if = NULL;
 static const audio_codec_ctrl_if_t *play_ctrl_if = NULL;
 static const audio_codec_if_t *play_codec_if = NULL;
 static const audio_codec_gpio_if_t *gpio_if = NULL;
 static esp_codec_dev_handle_t play_dev = NULL;
 
-static i2c_master_bus_handle_t i2c_bus_handle = NULL;
+static i2c_master_bus_handle_t i2c_bus_handle = NULL; // Shared I2C bus
 
+// Getter functions so main.c can access the speaker codec and I2C bus
 esp_codec_dev_handle_t esp_ret_play_dev(void) { return play_dev; }
 
 i2c_master_bus_handle_t esp_ret_i2c_handle(void) { return i2c_bus_handle; }
 
+// Start the I2C master bus on GPIO 10 (SCL) and GPIO 11 (SDA)
 static esp_err_t i2c_master_init(void) {
   const i2c_master_bus_config_t bus_config = {
       .i2c_port = I2C_NUM,
@@ -53,11 +68,11 @@ static esp_err_t i2c_master_init(void) {
   return ESP_OK;
 }
 
-static i2c_master_dev_handle_t s_tca9555_dev = NULL;
+static i2c_master_dev_handle_t s_tca9555_dev = NULL; // I2C device handle for TCA9555 expander
 
 /**
  * Powers ON the Speaker Power Amplifier (PA) via TCA9555 I2C GPIO Expander
- * (Port 1 Pin 0 / Pin 8)
+ * (Port 1 Pin 0 / Pin 8) and configures the 3 user buttons as inputs.
  */
 static esp_err_t enable_speaker_pa_tca9555(void) {
   if (!i2c_bus_handle) {
@@ -68,7 +83,7 @@ static esp_err_t enable_speaker_pa_tca9555(void) {
   i2c_device_config_t dev_cfg = {
       .dev_addr_length = I2C_ADDR_BIT_LEN_7,
       .device_address = 0x20, // TCA9555 default I2C address
-      .scl_speed_hz = 100000,
+      .scl_speed_hz = 100000, // 100 kHz standard I2C speed
   };
 
   esp_err_t err =
@@ -97,10 +112,12 @@ static esp_err_t enable_speaker_pa_tca9555(void) {
   return ESP_OK;
 }
 
+// Read all 16 GPIO input pins from the TCA9555 chip (low byte = Port 0, high byte = Port 1)
+// Active-low: a button bit becomes 0 when pressed and 1 when released.
 uint16_t bsp_board_read_tca9555_inputs(void) {
   if (!s_tca9555_dev)
     return 0xFFFF;
-  uint8_t reg = 0x00; // Input Port 0
+  uint8_t reg = 0x00; // Input Port 0 register address
   uint8_t data[2] = {0xFF, 0xFF};
   if (i2c_master_transmit_receive(s_tca9555_dev, &reg, 1, data, 2, 100) ==
       ESP_OK) {
@@ -109,18 +126,21 @@ uint16_t bsp_board_read_tca9555_inputs(void) {
   return 0xFFFF;
 }
 
+// Set up full-duplex I2S digital audio bus (both TX for speaker and RX for microphones)
 static esp_err_t bsp_i2s_init(int i2s_num, uint32_t sample_rate,
                               int channel_format, int bits_per_chan) {
   esp_err_t ret_val = ESP_OK;
   i2s_slot_mode_t channel_fmt = I2S_SLOT_MODE_STEREO;
 
+  // 8 DMA buffers of 256 frames keep audio flowing smoothly without CPU stutter
   i2s_chan_config_t chan_cfg =
       I2S_CHANNEL_DEFAULT_CONFIG(i2s_num, I2S_ROLE_MASTER);
   chan_cfg.dma_desc_num = 8;
   chan_cfg.dma_frame_num = 256;
-  chan_cfg.auto_clear_after_cb = true;
+  chan_cfg.auto_clear_after_cb = true; // Output silence automatically if buffer runs dry
   ret_val |= i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle);
 
+  // Configure I2S clocks and GPIO pins
   i2s_std_config_t std_cfg = {
       .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
       .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(16, channel_fmt),
@@ -142,6 +162,7 @@ static esp_err_t bsp_i2s_init(int i2s_num, uint32_t sample_rate,
   return ret_val;
 }
 
+// Initialize the ES7210 microphone ADC chip at 16 kHz, 2-channel 32-bit I2S
 esp_err_t bsp_codec_adc_init(int sample_rate) {
   audio_codec_i2s_cfg_t i2s_cfg = {
       .port = 1,
@@ -175,6 +196,7 @@ esp_err_t bsp_codec_adc_init(int sample_rate) {
   };
   esp_codec_dev_open(record_dev, &fs);
 
+  // Boost all 4 microphone channels by RECORD_VOLUME (24 dB)
   esp_codec_dev_set_in_channel_gain(
       record_dev, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), RECORD_VOLUME);
   esp_codec_dev_set_in_channel_gain(
@@ -187,6 +209,7 @@ esp_err_t bsp_codec_adc_init(int sample_rate) {
   return ESP_OK;
 }
 
+// Initialize the ES8311 speaker DAC chip for playback
 esp_err_t bsp_codec_dac_init(int sample_rate, int channel_format,
                              int bits_per_chan) {
   audio_codec_i2s_cfg_t i2s_cfg = {
@@ -205,7 +228,7 @@ esp_err_t bsp_codec_dac_init(int sample_rate, int channel_format,
       .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
       .ctrl_if = (audio_codec_ctrl_if_t *)play_ctrl_if,
       .gpio_if = (audio_codec_gpio_if_t *)gpio_if,
-      .pa_pin = -1,
+      .pa_pin = -1, // Amplifier is controlled via TCA9555 instead of direct GPIO
       .use_mclk = false,
   };
   play_codec_if = es8311_codec_new(&es8311_cfg);
@@ -229,6 +252,7 @@ esp_err_t bsp_codec_dac_init(int sample_rate, int channel_format,
   return ESP_OK;
 }
 
+// Read microphone samples from ES7210; if !is_get_raw_channel, reorder channels for AFE
 esp_err_t esp_get_feed_data(bool is_get_raw_channel, int16_t *buffer,
                             int buffer_len) {
   esp_err_t ret = ESP_OK;
@@ -249,8 +273,9 @@ esp_err_t esp_get_feed_data(bool is_get_raw_channel, int16_t *buffer,
 
 int esp_get_feed_channel(void) { return ADC_I2S_CHANNEL; }
 
-static int s_current_volume = PLAYER_VOLUME;
+static int s_current_volume = PLAYER_VOLUME; // Tracks current volume percentage
 
+// Clamp volume to 0..100% and update the ES8311 speaker codec
 esp_err_t bsp_board_set_volume(int volume) {
   if (volume < 0)
     volume = 0;
@@ -267,20 +292,21 @@ esp_err_t bsp_board_set_volume(int volume) {
 
 int bsp_board_get_volume(void) { return s_current_volume; }
 
+// Master board startup function called once in app_main()
 esp_err_t esp_board_init(uint32_t sample_rate, int channel_format,
                          int bits_per_chan) {
-  i2c_master_init();
-  enable_speaker_pa_tca9555();
+  i2c_master_init();              // 1. Start I2C bus
+  enable_speaker_pa_tca9555();    // 2. Turn on speaker amp & configure button expander
 
   s_play_sample_rate = sample_rate;
   s_play_channel_format = channel_format;
   s_bits_per_chan = bits_per_chan;
 
-  bsp_i2s_init(1, 16000, 2, 16);
-  bsp_codec_adc_init(16000);
-  bsp_codec_dac_init(16000, 1, 16);
+  bsp_i2s_init(1, 16000, 2, 16);  // 3. Start I2S digital audio bus
+  bsp_codec_adc_init(16000);      // 4. Start microphone ADC
+  bsp_codec_dac_init(16000, 1, 16); // 5. Start speaker DAC
 
-  bsp_board_set_volume(PLAYER_VOLUME);
+  bsp_board_set_volume(PLAYER_VOLUME); // 6. Set initial speaker volume
 
   return ESP_OK;
 }

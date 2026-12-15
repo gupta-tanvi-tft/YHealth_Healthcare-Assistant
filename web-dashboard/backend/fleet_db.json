@@ -6,11 +6,11 @@
     "patient_id": "67c811208aae4f23ddbe3957",
     "name": "Himanshu",
     "status": "standby",
-    "ip_address": "192.168.50.35",
-    "wifi_ssid": "TFTus-WiFi",
+    "ip_address": "10.77.129.102",
+    "wifi_ssid": "Marsnet",
     "wifi_connected": true,
     "status_reason": "Standby Mode (Wi-Fi ON • WebSocket Halted • Mic Active)",
-    "wifi_rssi": -55,
+    "wifi_rssi": -68,
     "last_seen_at": "Just now"
   },
   {
@@ -24,7 +24,7 @@
     "wifi_ssid": "TFTus-WiFi",
     "wifi_connected": true,
     "status_reason": "Standby Mode (Wi-Fi ON • WebSocket Halted • Mic Active)",
-    "wifi_rssi": -50,
+    "wifi_rssi": -45,
     "last_seen_at": "Just now"
   }
 ]

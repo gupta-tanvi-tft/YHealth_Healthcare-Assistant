@@ -1,3 +1,19 @@
+// ============================================================================
+// main.c — YHealth Smart Speaker Firmware (ESP32-S3)
+// ============================================================================
+// This is the brain of the smart speaker. It runs several FreeRTOS tasks:
+//   - mic_stream_task    : Reads 16 kHz mic audio, runs high-pass filter & VAD/
+//                          wakeword ("LIRA" / "HELLO ASSISTANT"), compresses with
+//                          IMA-ADPCM, and streams to the cloud over WebSocket.
+//   - audio_playback_task: Reads decoded PCM audio out of the ring buffer and
+//                          plays it through the ES8311 speaker DAC.
+//   - websocket_event_handler: Receives JSON events & ADPCM/PCM audio from
+//                          `speaker.yhealth.me` and feeds the ring buffer.
+//   - led_task / button_task / usb_serial_listener_task: Drives the 7 RGB LEDs,
+//                          hardware buttons (Vol+/Vol-/Mute/Interrupt), and USB
+//                          commands (SET_WIFI, SET_SERVER, SET_ID).
+// ============================================================================
+
 #include "bsp_board.h"
 #include "driver/gpio.h"
 #include "esp_crt_bundle.h"
@@ -26,6 +42,13 @@
 #include "esp_sntp.h"
 #include "cJSON.h"
 #include "ima_adpcm.h"
+#include "esp_afe_sr_iface.h"
+#include "esp_afe_sr_models.h"
+#include "esp_afe_config.h"
+#include "esp_mn_iface.h"
+#include "esp_mn_models.h"
+#include "esp_mn_speech_commands.h"
+#include "model_path.h"
 
 static const char *TAG = "GEMINI_ASSISTANT";
 
@@ -59,23 +82,23 @@ static bool s_has_nvs_role         = false;
 #define VAD_ACTIVE_THRESHOLD_RMS 55.0f // "user is talking" (after 120Hz HPF)
 #define WAKE_CONFIRM_CHUNKS                                                    \
   2 // need 2 loud chunks (~64 ms) so clicks don't wake us
-#define MIN_SPEECH_DURATION_MS 200 // ignore blips shorter than this
-#define SILENCE_TIMEOUT_MS 800     // trailing silence => natural human conversational pause
+#define MIN_SPEECH_DURATION_MS 350 // ignore brief 1-word noise blips (e.g. 'me', 'team')
+#define SILENCE_TIMEOUT_MS 280     // trailing silence after AFE VAD drops (300+280 = 580 ms total)
 #define IDLE_STANDBY_TIMEOUT_S 120 // 2 minutes inactivity => Sleep / Standby
 #define INACTIVITY_SLEEP_TIMEOUT_S                                             \
   120 // 2 minutes (120 s) => Disconnect & Sleep
-#define GEMINI_RESPONSE_TIMEOUT_MS 15000 // 15s to allow tool-call execution
+#define GEMINI_RESPONSE_TIMEOUT_MS 25000 // 25s to allow slow patient API tool-call execution
 #define MIC_HOLDOFF_AFTER_PLAYBACK_MS                                          \
-  400 // keep mic muted after speaker stops (room echo tail)
+  150 // keep mic muted briefly after speaker stops (AEC handles echo tail)
 #define BARGE_IN_THRESHOLD_RMS                                                 \
   200.0f // deliberate speech while the speaker is active
 #define BARGE_IN_CONFIRM_CHUNKS 5 // 160 ms confirms barge-in speech
 
 // Playback (matched to commit 31bb570 with jitter-free buffering)
 #define PLAYBACK_RB_SIZE          65536 // 2.0 s of 16 kHz mono s16
-#define PLAYBACK_PREBUFFER_BYTES  6400  // 200 ms cushion before (re)starting playback (matched to 31bb570)
+#define PLAYBACK_PREBUFFER_BYTES  2048  // 64 ms cushion before (re)starting playback (low-latency start)
 #define PLAYBACK_STALL_TIMEOUT_MS 6000  // Tolerate tool-call gaps mid-turn
-#define PLAYBACK_TAIL_FLUSH_MS    250   // Play short tail if turn_complete is late (matched to 31bb570)
+#define PLAYBACK_TAIL_FLUSH_MS    150   // Play short tail if turn_complete is late (low-latency end)
 
 // ==========================================================
 // STATE
@@ -112,8 +135,11 @@ static esp_websocket_client_handle_t s_persistent_ws_client = NULL;
 static SemaphoreHandle_t s_ws_connect_mutex = NULL;
 static SemaphoreHandle_t s_ws_send_mutex = NULL;
 static volatile bool s_ws_connected = false;
+static volatile int64_t s_ws_start_ms = 0;
 static ws_playback_ctx_t s_playback_ctx;
 static RingbufHandle_t s_audio_play_rb = NULL;
+static RingbufHandle_t s_aec_ref_rb = NULL; // Playback reference ring buffer for esp-sr AEC
+static volatile bool s_aec_ref_reset = false; // Clears residual reference cache on flush/finish
 static volatile bool s_turn_complete = false;
 static volatile bool s_end_conversation_after_playback = false;
 static volatile bool s_status_only_after_playback = false;
@@ -138,20 +164,25 @@ static void show_volume(int vol);
 
 static inline int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
-// Atomic accounting of bytes sitting in the ring buffer (two tasks touch it).
+// ==============================================================================
+// RING BUFFER BYTE ACCOUNTING (Thread-safe between WebSocket producer & Playback consumer)
+// ==============================================================================
+// The WebSocket task writes audio chunks into `s_audio_play_rb` (producer), while
+// `audio_playback_task` reads them out to the speaker DAC (consumer). Atomic ops
+// let both cores update `s_buffered_bytes` without a mutex or race condition.
 static inline void buffered_add(size_t n) {
-  __atomic_fetch_add(&s_buffered_bytes, n, __ATOMIC_SEQ_CST);
+  __atomic_fetch_add(&s_buffered_bytes, n, __ATOMIC_SEQ_CST); // Atomically add `n` bytes pushed into ring buffer
 }
 static inline void buffered_sub(size_t n) {
-  size_t cur = __atomic_load_n(&s_buffered_bytes, __ATOMIC_SEQ_CST);
+  size_t cur = __atomic_load_n(&s_buffered_bytes, __ATOMIC_SEQ_CST); // Read current queued byte count
   size_t nv;
   do {
-    nv = (cur > n) ? (cur - n) : 0;
+    nv = (cur > n) ? (cur - n) : 0; // Clamp at 0 so counter can never underflow below zero
   } while (!__atomic_compare_exchange_n(&s_buffered_bytes, &cur, nv, false,
-                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)); // Retry if another core updated `s_buffered_bytes`
 }
 static inline size_t buffered_get(void) {
-  return __atomic_load_n(&s_buffered_bytes, __ATOMIC_SEQ_CST);
+  return __atomic_load_n(&s_buffered_bytes, __ATOMIC_SEQ_CST); // Thread-safe read of queued playback bytes
 }
 
 static float compute_pcm_rms(const int16_t *pcm_samples, int num_samples) {
@@ -177,7 +208,10 @@ static void update_led_state(conv_state_t state) {
   (void)state; // LED animation task reads s_conv_state directly
 }
 
-// Drops everything queued for playback (used on manual stop / disconnect only).
+static volatile bool s_flush_requested = false;
+static volatile bool s_clean_mn_on_speaking = false;
+
+// Drops everything queued for playback safely via audio_playback_task (single-consumer ringbuffer).
 static void flush_playback_ringbuffer(void) {
   s_is_prebuffering = true;
   s_turn_complete = false;
@@ -185,15 +219,7 @@ static void flush_playback_ringbuffer(void) {
   s_status_only_after_playback = false;
   s_has_odd_byte = false;
   s_playback_ended_time_ms = now_ms();
-  if (s_audio_play_rb) {
-    size_t sz = 0;
-    uint8_t *it;
-    while ((it = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &sz, 0)) !=
-           NULL) {
-      buffered_sub(sz);
-      vRingbufferReturnItem(s_audio_play_rb, (void *)it);
-    }
-  }
+  s_flush_requested = true;
 }
 
 // maybe_send_pending_interrupt moved below
@@ -203,31 +229,49 @@ static volatile bool s_is_interrupting = false;
 static char pending_reason[32] = {0};
 static void maybe_send_pending_interrupt(void);
 // KWS (keyword spotting) disabled – removed unused variables
-static int64_t s_last_interrupt_time_ms = 0;
-static void request_interruption(const char *reason) {
+// -----------------------------------------------------------------------------
+// Barge-In / Interruption Handler
+// Stops active speaker playback immediately, switches state back to LISTENING,
+// and queues a JSON {"type":"interrupt"} message so the backend/Gemini stops
+// generating the current reply.
+// -----------------------------------------------------------------------------
+static int64_t s_last_interrupt_time_ms = 0; // Timestamp of last interrupt (500 ms debounce)
+static void request_interruption_internal(const char *reason, bool notify_server) {
   int64_t now = now_ms();
+  // No active reply to interrupt if we're already idle in STANDBY
   if (s_conv_state == CONV_STATE_STANDBY) {
     ESP_LOGI(TAG, "⏹️ Interrupt ignored – already standby");
     return;
   }
+  // Ignore duplicate interrupt triggers within 500 ms (debounce)
   if (now - s_last_interrupt_time_ms < 500) {
     ESP_LOGI(TAG, "⏹️ Interrupt already in flight, skipping duplicate");
     return;
   }
   s_last_interrupt_time_ms = now;
   ESP_LOGI(TAG, "⏹️ Interrupt requested (%s)", reason);
-  // Stop any ongoing playback and reset state
-  s_is_interrupting = true;
+  // 1) Set interrupting flag only if we initiated the interrupt (avoid dropping
+  //    the fresh reply when Gemini Live already switched turns via "interrupted")
+  if (notify_server) {
+    s_is_interrupting = true;
+  }
+  // 2) Signal audio_playback_task to flush the ring buffer safely on its own thread
   flush_playback_ringbuffer();
   s_playback_ctx.is_playing = false;
+  // 3) Switch conversation state + LEDs back to LISTENING so the user can speak
   s_conv_state = CONV_STATE_LISTENING;
   s_last_speech_time_ms = now;
   update_led_state(CONV_STATE_LISTENING);
-  // Queue interrupt for sending
-  pending_interrupt = true;
-  strncpy(pending_reason, reason, sizeof(pending_reason) - 1);
-  // Try to send immediately if WS is ready
-  maybe_send_pending_interrupt();
+  // 4) Queue the WebSocket interrupt notification only when initiated locally
+  if (notify_server) {
+    pending_interrupt = true;
+    strncpy(pending_reason, reason, sizeof(pending_reason) - 1);
+    maybe_send_pending_interrupt();
+  }
+}
+
+static void request_interruption(const char *reason) {
+  request_interruption_internal(reason, true);
 }
 
 // ==========================================================
@@ -389,11 +433,16 @@ static void finish_playback(void) {
   s_playback_ctx.is_playing = false;
   s_is_prebuffering = true;
   s_turn_complete = false;
-  s_playback_ended_time_ms = now_ms();
+  s_aec_ref_reset = true;
   bool status_only = s_status_only_after_playback;
   s_status_only_after_playback = false;
   bool end_conversation = s_end_conversation_after_playback;
   s_end_conversation_after_playback = false;
+  if (s_is_interrupting || s_flush_requested ||
+      s_conv_state == CONV_STATE_LISTENING) {
+    return;
+  }
+  s_playback_ended_time_ms = now_ms();
   if (end_conversation) {
     s_conv_state = CONV_STATE_STANDBY;
     s_last_speech_time_ms = now_ms();
@@ -415,14 +464,62 @@ static void finish_playback(void) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Audio Playback Task (Ring Buffer Consumer)
+// Runs in a dedicated FreeRTOS task. It drains 16-bit PCM audio bytes from
+// `s_audio_play_rb` and writes them to the I2S speaker codec (`play_dev`).
+// Because FreeRTOS Ringbuffer only allows ONE consumer safely without external
+// locking, ALL dequeuing and flushing of `s_audio_play_rb` happens right here.
+// -----------------------------------------------------------------------------
 static void audio_playback_task(void *pvParameters) {
-  int stall_ms = 0;
+  int stall_ms = 0; // Tracks how long we've waited mid-reply for more audio
 
   while (1) {
-    // ---- (Re)buffering: absorb Wi-Fi jitter before/after an underrun ----
+    // 1) Handle a pending flush request (e.g., user barged in or new turn started).
+    // Only this consumer task touches xRingbufferReceive, preventing race conditions.
+    if (s_flush_requested) {
+      s_flush_requested = false; // Acknowledge the flush request
+      if (s_audio_play_rb) {
+        size_t sz = 0;
+        uint8_t *it;
+        // Apply a smooth 10 ms (160-sample) linear fade-out on the first queued chunk to prevent DAC clicks
+        if ((it = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &sz, 0)) != NULL) {
+          if (s_playback_ctx.play_dev && sz >= sizeof(int16_t)) {
+            size_t samples = sz / sizeof(int16_t);
+            size_t fade_n = samples < 160 ? samples : 160;
+            int16_t fade_buf[160];
+            const int16_t *src = (const int16_t *)it;
+            for (size_t fi = 0; fi < fade_n; fi++) {
+              float gain = 1.0f - ((float)fi / (float)fade_n);
+              fade_buf[fi] = (int16_t)((float)src[fi] * gain);
+            }
+            esp_codec_dev_write(s_playback_ctx.play_dev, fade_buf, (int)(fade_n * sizeof(int16_t)));
+          }
+          buffered_sub(sz);
+          vRingbufferReturnItem(s_audio_play_rb, (void *)it);
+        }
+        // Drain every remaining queued item until the ring buffer is completely empty (0 timeout = non-blocking)
+        while ((it = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &sz, 0)) != NULL) {
+          buffered_sub(sz);                           // Subtract these bytes from our atomic counter
+          vRingbufferReturnItem(s_audio_play_rb, (void *)it); // Free the slot back to the ring buffer
+        }
+      }
+      if (s_aec_ref_rb) {
+        size_t rsz = 0;
+        uint8_t *rit;
+        while ((rit = (uint8_t *)xRingbufferReceive(s_aec_ref_rb, &rsz, 0)) != NULL) {
+          vRingbufferReturnItem(s_aec_ref_rb, (void *)rit);
+        }
+      }
+      s_aec_ref_reset = true;
+      stall_ms = 0; // Reset stall timer after clearing old audio
+    }
+
+    // 2) (Re)buffering phase: absorb Wi-Fi jitter before starting or after an underrun
     if (s_is_prebuffering) {
-      size_t buffered = buffered_get();
-      bool have = buffered > 0;
+      size_t buffered = buffered_get(); // Read total bytes currently sitting in the ring buffer
+      bool have = buffered > 0;         // True if at least 1 byte is waiting
+      // If no new audio arrived for PLAYBACK_TAIL_FLUSH_MS, play whatever tail bytes remain
       bool stale =
           have && ((now_ms() - s_last_audio_rx_ms) > PLAYBACK_TAIL_FLUSH_MS);
       // At start of reply: wait for full 200ms cushion (6400B).
@@ -430,44 +527,71 @@ static void audio_playback_task(void *pvParameters) {
       size_t threshold = s_playback_ctx.is_playing ? 1024 : PLAYBACK_PREBUFFER_BYTES;
       if (buffered >= threshold ||
           (have && (s_turn_complete || stale))) {
-        s_is_prebuffering = false;
+        s_is_prebuffering = false; // Enough audio buffered (or reply finished); start playing
       } else {
-        if (s_playback_ctx.is_playing) { // waiting for more audio mid-turn
-          stall_ms += 10;
+        if (s_playback_ctx.is_playing) { // Waiting for more audio mid-turn
+          stall_ms += 10;                // Count 10 ms per loop iteration
+          // If server said turn is done, or we waited too long, end playback cleanly
           if (s_turn_complete || stall_ms >= PLAYBACK_STALL_TIMEOUT_MS) {
             finish_playback();
             stall_ms = 0;
           }
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
-        continue;
+        vTaskDelay(pdMS_TO_TICKS(10)); // Sleep 10 ms before re-checking buffer level
+        continue;                      // Skip reading from ring buffer until prebuffer is ready
       }
     }
 
+    // 3) Read the next chunk of PCM audio from the ring buffer
     size_t item_size = 0;
     // Wait up to 100 ms (matched to 31bb570) so normal packet arrival never triggers a false underrun
     uint8_t *item = (uint8_t *)xRingbufferReceive(s_audio_play_rb, &item_size,
                                                   pdMS_TO_TICKS(100));
 
     if (item != NULL) {
-      size_t raw_size = item_size;
-      item_size &= ~(size_t)1;
+      if (s_flush_requested || s_is_interrupting) {
+        buffered_sub(item_size);
+        vRingbufferReturnItem(s_audio_play_rb, (void *)item);
+        s_flush_requested = true;
+        continue;
+      }
+      size_t raw_size = item_size;     // Save exact allocated size so buffered_sub stays accurate
+      item_size &= ~(size_t)1;         // Force even byte count (16-bit PCM = 2 bytes per sample)
       if (item_size > 0) {
-        stall_ms = 0;
-        s_playback_ctx.is_playing = true;
+        stall_ms = 0;                  // Reset stall timer because we got valid audio
+        s_playback_ctx.is_playing = true; // Mark playback as active
+        // Transition state from LISTENING/THINKING -> SPEAKING on first audio chunk
         if (s_conv_state == CONV_STATE_LISTENING ||
             s_conv_state == CONV_STATE_THINKING) {
+          s_clean_mn_on_speaking = true;
           s_conv_state = CONV_STATE_SPEAKING;
-          update_led_state(CONV_STATE_SPEAKING);
+          update_led_state(CONV_STATE_SPEAKING); // Turn LEDs to speaking color
         }
-        if (s_playback_ctx.play_dev)
-          esp_codec_dev_write(s_playback_ctx.play_dev, (void *)item, item_size);
-        s_playback_ctx.total_audio_read += item_size;
+        // Send PCM samples in 512-byte (16 ms) slices so s_flush_requested stops audio
+        // immediately on barge-in and s_aec_ref_rb stays tightly aligned with I2S DMA.
+        if (s_playback_ctx.play_dev) {
+          size_t played = 0;
+          while (played < item_size) {
+            if (s_flush_requested || s_is_interrupting) {
+              break;
+            }
+            size_t slice = item_size - played;
+            if (slice > 512) {
+              slice = 512;
+            }
+            if (s_aec_ref_rb) {
+              xRingbufferSend(s_aec_ref_rb, (const void *)(item + played), slice, 0);
+            }
+            esp_codec_dev_write(s_playback_ctx.play_dev, (void *)(item + played), slice);
+            played += slice;
+          }
+          s_playback_ctx.total_audio_read += played; // Track total bytes played this turn
+        }
       }
-      buffered_sub(raw_size);
-      vRingbufferReturnItem(s_audio_play_rb, (void *)item);
+      buffered_sub(raw_size);                         // Decrement atomic byte counter
+      vRingbufferReturnItem(s_audio_play_rb, (void *)item); // Return ring buffer memory to FreeRTOS
     } else if (s_playback_ctx.is_playing) {
-      // Ring is empty right now.
+      // Ring is empty right now (timed out after 100 ms with no new audio).
       if (s_turn_complete) {
         finish_playback(); // real end of the reply
         stall_ms = 0;
@@ -482,10 +606,19 @@ static void audio_playback_task(void *pvParameters) {
 // ==========================================================
 // WEBSOCKET
 // ==========================================================
+// -----------------------------------------------------------------------------
+// Ring Buffer Producer: rb_push() & enqueue_audio()
+// Called by the WebSocket event handler when audio arrives from the server.
+// `rb_push()` writes an aligned chunk into the FreeRTOS ring buffer;
+// `enqueue_audio()` guarantees every queued item has an even number of bytes
+// (since 16-bit PCM audio requires 2 bytes per sample).
+// -----------------------------------------------------------------------------
 static void rb_push(const uint8_t *p, size_t n) {
+  // Try to copy `n` bytes into the ring buffer, waiting up to 200 ms if full
   if (xRingbufferSend(s_audio_play_rb, p, n, pdMS_TO_TICKS(200)) == pdTRUE) {
-    buffered_add(n);
+    buffered_add(n); // Update atomic counter so prebuffer logic sees the new bytes
   } else {
+    // Ring buffer stayed full for 200 ms — drop this chunk and log a warning
     s_dropped_bytes += n;
     ESP_LOGW(TAG, "Playback ring full — dropped %u bytes (total %u)",
              (unsigned)n, (unsigned)s_dropped_bytes);
@@ -495,22 +628,33 @@ static void rb_push(const uint8_t *p, size_t n) {
 static void enqueue_audio(const uint8_t *p, size_t n) {
   if (n == 0)
     return;
+  // If the previous network chunk ended with an odd leftover byte, pair it with p[0]
   if (s_has_odd_byte) {
-    uint8_t pair[2] = {s_odd_byte, p[0]};
-    rb_push(pair, 2);
-    p++;
-    n--;
-    s_has_odd_byte = false;
+    uint8_t pair[2] = {s_odd_byte, p[0]}; // Complete the 16-bit sample
+    rb_push(pair, 2);                     // Push the 2-byte sample into the ring buffer
+    p++;                                  // Advance pointer past the consumed first byte
+    n--;                                  // One fewer byte remaining
+    s_has_odd_byte = false;               // Leftover byte has now been paired
   }
+  // If the remaining byte count is still odd, hold back the last byte until next chunk
   if (n & 1) {
     s_odd_byte = p[n - 1];
     s_has_odd_byte = true;
     n--;
   }
+  // Push the even-aligned body into the ring buffer
   if (n)
     rb_push(p, n);
 }
 
+// -----------------------------------------------------------------------------
+// WebSocket Event Handler (Network Producer)
+// Runs whenever the persistent WebSocket connects, disconnects, or receives data:
+//   - OpCode 0x01 (Text/JSON): handles session_ready (ADPCM negotiation),
+//     set_volume (remote dashboard volume), turn_complete, conversation_end.
+//   - OpCode 0x02/0x00 (Binary Audio): decodes IMA-ADPCM (if negotiated) to
+//     16-bit PCM and pushes it into `s_audio_play_rb` for speaker playback.
+// -----------------------------------------------------------------------------
 static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                     int32_t event_id, void *event_data) {
   esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
@@ -535,9 +679,11 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
     if (s_ws_connected)
       ESP_LOGW(TAG, "⚡ WebSocket disconnected");
     s_ws_connected = false;
+    s_ws_start_ms = 0;
     s_session_ready = false;
     s_use_adpcm = false;
-    if (s_conv_state != CONV_STATE_STANDBY) {
+    if (s_conv_state != CONV_STATE_STANDBY &&
+        s_conv_state != CONV_STATE_SLEEP && !s_ws_sleep) {
       // Server-side conversation context is gone; start clean on next voice
       // activity.
       s_conv_state = CONV_STATE_STANDBY;
@@ -578,7 +724,14 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
       }
       if (payload_contains(data->data_ptr, data->data_len, "conversation_end"))
         s_end_conversation_after_playback = true;
+      if (payload_contains(data->data_ptr, data->data_len, "interrupt_ack")) {
+        s_is_interrupting = false;
+        ESP_LOGI(TAG, "✅ [BARGE-IN] Received interrupt_ack TCP fence");
+      }
       if (payload_contains(data->data_ptr, data->data_len, "turn_complete")) {
+        if (s_is_interrupting && (now_ms() - s_last_interrupt_time_ms) < 1000) {
+          break; // ignore suppressed turn_complete from the interrupted turn
+        }
         s_turn_complete = true;
         if (s_conv_state == CONV_STATE_THINKING) {
           // No audio means playback cannot transition the state later.
@@ -602,6 +755,11 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                data->data_len > 0 && s_audio_play_rb) {
       if (s_conv_state == CONV_STATE_STANDBY)
         break; // user stopped the session; discard the rest of the reply
+      if (s_is_interrupting) {
+        if ((now_ms() - s_last_interrupt_time_ms) < 1000)
+          break; // discard leftover in-flight chunks until interrupt_ack or 1000 ms fallback
+        s_is_interrupting = false;
+      }
       // A turn_complete left over from a turn that never played audio is stale.
       if (s_turn_complete && !s_playback_ctx.is_playing && buffered_get() == 0)
         s_turn_complete = false;
@@ -654,6 +812,12 @@ static esp_err_t lookup_http_event_handler(esp_http_client_event_t *evt) {
   return ESP_OK;
 }
 
+// -----------------------------------------------------------------------------
+// Device Lookup Task (runs once after Wi-Fi connects)
+// Asks the YHealth backend API which doctor or patient owns this speaker
+// (`device_id` + `mac_address`) and saves the returned `role` and `role_id`
+// into NVS flash so future boots already know who is assigned.
+// -----------------------------------------------------------------------------
 static void device_lookup_task(void *pvParameters) {
   if (s_device_lookup_done) {
     vTaskDelete(NULL);
@@ -661,7 +825,7 @@ static void device_lookup_task(void *pvParameters) {
   }
 
   char post_data[256];
-  // Format device_id to 6 digits for database compatibility (SPK-%06lu)
+  // Format device_id to 6 digits for database compatibility (e.g. SPK-1 -> SPK-000001)
   char api_dev_id[32] = {0};
   unsigned long id_num = 0;
   if (sscanf(s_device_id, "SPK-%lu", &id_num) == 1 || sscanf(s_device_id, "spk-%lu", &id_num) == 1) {
@@ -674,6 +838,7 @@ static void device_lookup_task(void *pvParameters) {
            "{\"device_id\":\"%s\",\"mac_address\":\"%s\"}",
            api_dev_id, s_mac_str);
 
+  // Buffer where lookup_http_event_handler() collects the HTTP JSON response
   char response_buffer[2048] = {0};
   lookup_resp_t resp = {
       .buf = response_buffer,
@@ -816,6 +981,11 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
       xSemaphoreGive(s_ws_connect_mutex);
       return ESP_OK;
     }
+    // Do not kill a WebSocket client that is still completing its TLS handshake
+    if (s_ws_start_ms > 0 && (now_ms() - s_ws_start_ms) < 8000) {
+      xSemaphoreGive(s_ws_connect_mutex);
+      return ESP_ERR_TIMEOUT;
+    }
 
     // Safely stop and destroy the client without race condition with send tasks
     s_ws_connected = false;
@@ -839,6 +1009,24 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
     strncpy(ssid, (char *)ap_info.ssid, sizeof(ssid) - 1);
   }
 
+  char ssid_enc[100] = "Unknown";
+  {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t j = 0;
+    for (size_t i = 0; ssid[i] != '\0' && j + 4 < sizeof(ssid_enc); i++) {
+      unsigned char c = (unsigned char)ssid[i];
+      if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+        ssid_enc[j++] = (char)c;
+      } else {
+        ssid_enc[j++] = '%';
+        ssid_enc[j++] = hex[(c >> 4) & 0x0F];
+        ssid_enc[j++] = hex[c & 0x0F];
+      }
+    }
+    ssid_enc[j] = '\0';
+  }
+
   char ws_url[512];
   const char *eff_host = s_has_nvs_server ? s_nvs_server_host : SERVER_IP;
   const char *eff_port = s_has_nvs_server ? s_nvs_server_port : SERVER_PORT;
@@ -853,14 +1041,14 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
   const char *eff_role_id = (s_has_nvs_role && strlen(s_nvs_role_id) > 0) ? s_nvs_role_id : s_device_id;
 
   if (eff_tls || strcmp(eff_port, "443") == 0) {
-    snprintf(ws_url, sizeof(ws_url), "wss://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm",
-             eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
+    snprintf(ws_url, sizeof(ws_url), "wss://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm&aec=1",
+             eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid_enc);
   } else if (strlen(eff_port) == 0 || strcmp(eff_port, "80") == 0) {
-    snprintf(ws_url, sizeof(ws_url), "ws://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm",
-             eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
+    snprintf(ws_url, sizeof(ws_url), "ws://%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm&aec=1",
+             eff_host, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid_enc);
   } else {
-    snprintf(ws_url, sizeof(ws_url), "ws://%s:%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm",
-             eff_host, eff_port, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid);
+    snprintf(ws_url, sizeof(ws_url), "ws://%s:%s/ws/live/%s?role=%s&role_id=%s&device_id=%s&mac=%s&rssi=%d&ssid=%s&codec=adpcm&aec=1",
+             eff_host, eff_port, eff_role_id, eff_role, eff_role_id, s_device_id, s_mac_str, rssi, ssid_enc);
   }
 
   ESP_LOGI(TAG, "Connecting WebSocket: %s", ws_url);
@@ -886,6 +1074,7 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
   esp_websocket_register_events(s_persistent_ws_client, WEBSOCKET_EVENT_ANY,
                                 websocket_event_handler, (void *)ctx);
 
+  s_ws_start_ms = now_ms();
   esp_err_t err = esp_websocket_client_start(s_persistent_ws_client);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to start WebSocket: %s", esp_err_to_name(err));
@@ -908,31 +1097,49 @@ static esp_err_t ensure_websocket_connected(ws_playback_ctx_t *ctx) {
 }
 
 static inline bool ws_ready(void) {
-  return s_ws_connected && (s_persistent_ws_client != NULL);
+  esp_websocket_client_handle_t client = s_persistent_ws_client;
+  if (s_ws_sleep || !s_ws_connected || !client) return false;
+  if (!esp_websocket_client_is_connected(client)) {
+    s_ws_connected = false;
+    s_session_ready = false;
+    return false;
+  }
+  return true;
 }
 
 static int safe_ws_send_text(const char *text, int len, TickType_t timeout) {
-  if (!s_ws_connected || !s_persistent_ws_client) return -1;
+  if (!ws_ready()) return -1;
   if (!s_ws_send_mutex || xSemaphoreTake(s_ws_send_mutex, timeout) != pdTRUE) return -1;
   int ret = -1;
-  if (s_ws_connected && s_persistent_ws_client) {
+  if (s_ws_connected && s_persistent_ws_client && esp_websocket_client_is_connected(s_persistent_ws_client)) {
     ret = esp_websocket_client_send_text(s_persistent_ws_client, text, len, timeout);
+  } else {
+    s_ws_connected = false;
+    s_session_ready = false;
   }
   xSemaphoreGive(s_ws_send_mutex);
   return ret;
 }
 
 static int safe_ws_send_bin(const char *data, int len, TickType_t timeout) {
-  if (!s_ws_connected || !s_persistent_ws_client) return -1;
+  if (!ws_ready()) return -1;
   if (!s_ws_send_mutex || xSemaphoreTake(s_ws_send_mutex, timeout) != pdTRUE) return -1;
   int ret = -1;
-  if (s_ws_connected && s_persistent_ws_client) {
+  if (s_ws_connected && s_persistent_ws_client && esp_websocket_client_is_connected(s_persistent_ws_client)) {
     ret = esp_websocket_client_send_bin(s_persistent_ws_client, data, len, timeout);
+  } else {
+    s_ws_connected = false;
+    s_session_ready = false;
   }
   xSemaphoreGive(s_ws_send_mutex);
   return ret;
 }
 
+// -----------------------------------------------------------------------------
+// Encode & Send Microphone Audio Chunk
+// If the server negotiated IMA-ADPCM in `session_ready`, compresses 16-bit PCM
+// ~4x smaller before sending over the WebSocket; otherwise sends raw PCM.
+// -----------------------------------------------------------------------------
 static int send_mic_audio_chunk(const void *pcm_data, size_t pcm_bytes, TickType_t timeout) {
   if (s_use_adpcm && pcm_bytes >= 4 && (pcm_bytes % 4 == 0) && pcm_bytes <= 4096) {
     uint8_t adpcm_buf[4 + 2048];
@@ -969,6 +1176,12 @@ static void maybe_send_pending_interrupt(void) {
   ESP_LOGW(TAG, "⏹️ Giving up after retries – will retry on next reconnect");
 }
 
+// -----------------------------------------------------------------------------
+// Sleep Mode Transitions (Power & Privacy Saving)
+// `enter_sleep_mode`: notifies backend, closes WebSocket, flushes audio buffer,
+// and waits locally for the wake word or SET button.
+// `exit_sleep_mode`: wakes background WebSocket reconnect and enters LISTENING.
+// -----------------------------------------------------------------------------
 static void enter_sleep_mode(const char *reason) {
   ESP_LOGI(TAG,
            "🛑 Entering SLEEP mode (%s): notifying backend & entering local standby.",
@@ -1085,8 +1298,47 @@ static void heartbeat_task(void *pvParameters) {
   }
 }
 
+// Helper: pull `n_samples` of 16 kHz mono playback reference from `s_aec_ref_rb`
+// (zero-padded when speaker is silent so AEC stays time-aligned).
+static void aec_read_ref_samples(int16_t *dst, size_t n_samples) {
+  static uint8_t s_ref_cache[2048];
+  static size_t s_ref_cache_len = 0;
+  if (s_aec_ref_reset) {
+    s_aec_ref_reset = false;
+    s_ref_cache_len = 0;
+  }
+  size_t need_bytes = n_samples * sizeof(int16_t);
+  size_t filled = 0;
+
+  while (filled < need_bytes) {
+    if (s_ref_cache_len > 0) {
+      size_t take = need_bytes - filled;
+      if (take > s_ref_cache_len) take = s_ref_cache_len;
+      memcpy(((uint8_t *)dst) + filled, s_ref_cache, take);
+      filled += take;
+      if (take < s_ref_cache_len) {
+        memmove(s_ref_cache, s_ref_cache + take, s_ref_cache_len - take);
+      }
+      s_ref_cache_len -= take;
+      continue;
+    }
+    if (!s_aec_ref_rb) break;
+    size_t item_sz = 0;
+    uint8_t *item = (uint8_t *)xRingbufferReceive(s_aec_ref_rb, &item_sz, 0);
+    if (!item) break;
+    size_t copy_sz = item_sz;
+    if (copy_sz > sizeof(s_ref_cache)) copy_sz = sizeof(s_ref_cache);
+    memcpy(s_ref_cache, item, copy_sz);
+    s_ref_cache_len = copy_sz;
+    vRingbufferReturnItem(s_aec_ref_rb, (void *)item);
+  }
+  if (filled < need_bytes) {
+    memset(((uint8_t *)dst) + filled, 0, need_bytes - filled);
+  }
+}
+
 // ==========================================================
-// MIC STREAMING TASK (Core 1)
+// MIC STREAMING TASK (Core 1) — with esp-sr AEC + Full-Duplex ASR
 // ==========================================================
 static void continuous_mic_stream_task(void *pvParameters) {
   int chunk_samples = CHUNK_SAMPLES;
@@ -1103,7 +1355,7 @@ static void continuous_mic_stream_task(void *pvParameters) {
 
   int16_t *chunk_mono = (int16_t *)malloc(CHUNK_SAMPLES * sizeof(int16_t));
   int16_t *preroll = (int16_t *)calloc(CHUNK_SAMPLES * 2, sizeof(int16_t));
-#define PRECONN_CHUNKS 64
+#define PRECONN_CHUNKS 96 // ~3.0 seconds of pre-connect speech buffer during Sleep wake-up/reconnect
   int16_t (*preconn_buf)[CHUNK_SAMPLES] = (int16_t (*)[CHUNK_SAMPLES])calloc(PRECONN_CHUNKS * CHUNK_SAMPLES, sizeof(int16_t));
   int preconn_count = 0;
   if (!chunk_mono || !preroll || !preconn_buf) {
@@ -1115,6 +1367,103 @@ static void continuous_mic_stream_task(void *pvParameters) {
     vTaskDelete(NULL);
     return;
   }
+
+  // Initialize Espressif esp-sr AFE in Full-Duplex 1-Mic mode ("MR": Mic 1 + Playback Reference)
+  // Using "MR" avoids 2nd-mic channel saturation on ES7210 while keeping AEC_MODE_FD_LOW_COST.
+  srmodel_list_t *sr_models = esp_srmodel_init("model");
+  const esp_afe_sr_iface_t *afe_handle = NULL;
+  esp_afe_sr_data_t *afe_data = NULL;
+  int afe_feed_chunk = CHUNK_SAMPLES;
+  int16_t *afe_in_buf = NULL;
+  int16_t *afe_ref_buf = NULL;
+
+  afe_config_t *afe_cfg = afe_config_init("MR", sr_models, AFE_TYPE_FD, AFE_MODE_LOW_COST);
+  if (afe_cfg) {
+    afe_cfg->aec_init = true;
+    afe_cfg->aec_mode = AEC_MODE_FD_LOW_COST;
+    afe_cfg->aec_filter_length = 4;
+    afe_cfg->aec_nlp_level = AEC_NLP_LEVEL_AGGR;
+    afe_cfg->se_init = false;
+    afe_cfg->ns_init = false;
+    afe_cfg->vad_init = true;
+    afe_cfg->vad_mode = VAD_MODE_0;
+    afe_cfg->vad_min_speech_ms = 64;
+    afe_cfg->vad_min_noise_ms = 300;
+    afe_cfg->vad_delay_ms = 64;
+    char *wn_name = sr_models ? esp_srmodel_filter(sr_models, ESP_WN_PREFIX, NULL) : NULL;
+    afe_cfg->wakenet_init = (wn_name != NULL);
+    afe_cfg->wakenet_model_name = wn_name;
+    afe_cfg->wakenet_mode = DET_MODE_95;
+    afe_cfg->afe_linear_gain = 1.2f;
+    afe_cfg->agc_init = (wn_name != NULL);
+    afe_cfg->agc_mode = AFE_AGC_MODE_WAKENET;
+    afe_cfg->agc_compression_gain_db = 15;
+    afe_cfg->afe_perferred_core = 0;
+    afe_cfg->afe_perferred_priority = 6;
+    afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    afe_cfg = afe_config_check(afe_cfg);
+    afe_config_print(afe_cfg);
+    afe_handle = esp_afe_handle_from_config(afe_cfg);
+    if (afe_handle) {
+      afe_data = afe_handle->create_from_config(afe_cfg);
+    }
+    afe_config_free(afe_cfg);
+  }
+  if (afe_data && afe_handle) {
+    if (afe_handle->set_wakenet_threshold) {
+      afe_handle->set_wakenet_threshold(afe_data, 1, 0.40f);
+    }
+    if (afe_handle->enable_wakenet) {
+      afe_handle->enable_wakenet(afe_data);
+    }
+    afe_feed_chunk = afe_handle->get_feed_chunksize(afe_data);
+    int afe_nch = afe_handle->get_feed_channel_num(afe_data);
+    afe_in_buf = (int16_t *)malloc(afe_feed_chunk * afe_nch * sizeof(int16_t));
+    afe_ref_buf = (int16_t *)malloc(afe_feed_chunk * sizeof(int16_t));
+    ESP_LOGI(TAG, "🎧 [AEC-FD] esp-sr AFE initialized (feed=%d, fetch=%d, ch=%d)",
+             afe_feed_chunk, afe_handle->get_fetch_chunksize(afe_data), afe_nch);
+  } else {
+    ESP_LOGW(TAG, "⚠️ [AEC-FD] esp-sr AFE init failed; falling back to raw mono mic");
+  }
+
+  // Initialize Espressif MultiNet7 English neural keyword recognizer ("LIRA" + "HELLO ASSISTANT")
+  const esp_mn_iface_t *multinet = NULL;
+  model_iface_data_t *mn_data = NULL;
+  int mn_chunk = CHUNK_SAMPLES;
+  if (sr_models) {
+    char *mn_name = esp_srmodel_filter(sr_models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
+    if (mn_name) {
+      multinet = esp_mn_handle_from_name(mn_name);
+      if (multinet) {
+        mn_data = multinet->create(mn_name, 4000);
+        if (mn_data) {
+          mn_chunk = multinet->get_samp_chunksize(mn_data);
+          esp_mn_commands_alloc(multinet, mn_data);
+          esp_mn_commands_add(1, "lira");
+          esp_mn_commands_add(2, "hello assistant");
+          // Distractor phrases (cmd >= 10, ignored on match) give MultiNet7 competing
+          // hypotheses against clinic background speech without overlapping "lira".
+          static const char *const k_mn_distractors[] = {
+              "patient", "doctor", "record", "blood", "listen",
+              "okay", "sorry", "report", "sugar", "check",
+          };
+          for (size_t di = 0; di < sizeof(k_mn_distractors) / sizeof(k_mn_distractors[0]); di++) {
+            esp_mn_commands_add(10 + (int)di, k_mn_distractors[di]);
+          }
+          esp_mn_error_t *mn_err = esp_mn_commands_update();
+          if (mn_err) {
+            ESP_LOGW(TAG, "⚠️ [MultiNet7] %d command phrase(s) failed to parse", mn_err->num);
+          }
+          multinet->set_det_threshold(mn_data, 0.35f);
+          multinet->print_active_speech_commands(mn_data);
+          ESP_LOGI(TAG, "🧠 [MultiNet7] Initialized '%s' (chunk=%d, thresh=0.35)", mn_name, mn_chunk);
+        }
+      }
+    } else {
+      ESP_LOGD(TAG, "MultiNet7 model not present; using WakeNet9 ('wn9_heykira_tts3')");
+    }
+  }
+
   int pre_chunks = 0; // how many of those are valid (0..2)
   int wake_hits = 0;
 
@@ -1133,39 +1482,146 @@ static void continuous_mic_stream_task(void *pvParameters) {
       continue;
     }
 
-    // ES7210 2ch/32-bit -> mono 16-bit + 120 Hz High-Pass Filter
-    for (int i = 0; i < chunk_samples; i++) {
-      int32_t ch0 = (int32_t)(raw_chunk[CHANNELS * i + 0] >> 16);
-      int32_t ch1 = (int32_t)(raw_chunk[CHANNELS * i + 1] >> 16);
-      float x = (float)((ch0 + ch1) / 2);
-      float y = 0.954f * (hpf_y1 + x - hpf_x1);
-      hpf_x1 = x;
-      hpf_y1 = y;
-      if (y > 32767.0f) y = 32767.0f;
-      if (y < -32768.0f) y = -32768.0f;
-      chunk_mono[i] = (int16_t)y;
+    int out_samples = chunk_samples;
+    bool aec_vad_speech = false;
+    bool afe_wakenet_hit = false;
+    static int16_t s_vad_cache_buf[4096]; // up to 8192 bytes (256 ms @ 16 kHz)
+    static vad_state_t s_prev_afe_vad = VAD_SILENCE;
+    int vad_cache_bytes = 0;
+
+    if (afe_data && afe_handle && afe_in_buf && afe_ref_buf) {
+      // Feed Mic 1 + speaker playback reference ("MR") into esp-sr AFE
+      int fed = 0;
+      while (fed + afe_feed_chunk <= chunk_samples) {
+        aec_read_ref_samples(afe_ref_buf, afe_feed_chunk);
+        for (int i = 0; i < afe_feed_chunk; i++) {
+          int idx = fed + i;
+          afe_in_buf[2 * i + 0] = (int16_t)(raw_chunk[CHANNELS * idx + 0] >> 16);
+          afe_in_buf[2 * i + 1] = afe_ref_buf[i];
+        }
+        afe_handle->feed(afe_data, afe_in_buf);
+        fed += afe_feed_chunk;
+      }
+
+      afe_fetch_result_t *afe_res = NULL;
+      int fetched_samples = 0;
+      int16_t hpf_tmp[CHUNK_SAMPLES];
+      while (fetched_samples < chunk_samples) {
+        afe_fetch_result_t *f = afe_handle->fetch_with_delay(
+            afe_data, fetched_samples == 0 ? pdMS_TO_TICKS(5) : 0);
+        if (!f || f->ret_value == ESP_FAIL || !f->data || f->data_size <= 0) {
+          break;
+        }
+        int fsamp = f->data_size / sizeof(int16_t);
+        if (fetched_samples + fsamp > CHUNK_SAMPLES) {
+          fsamp = CHUNK_SAMPLES - fetched_samples;
+        }
+        memcpy(hpf_tmp + fetched_samples, f->data, fsamp * sizeof(int16_t));
+        fetched_samples += fsamp;
+        if (f->wakeup_state == WAKENET_DETECTED) {
+          afe_wakenet_hit = true;
+        }
+        if (f->vad_state == VAD_SPEECH) {
+          aec_vad_speech = true;
+          if (s_prev_afe_vad == VAD_SILENCE && f->vad_cache && f->vad_cache_size > 0 && vad_cache_bytes == 0) {
+            int copy_b = f->vad_cache_size & ~3; // keep 4-byte aligned for IMA-ADPCM
+            if (copy_b > (int)sizeof(s_vad_cache_buf)) {
+              copy_b = (int)sizeof(s_vad_cache_buf);
+            }
+            if (copy_b > 0) {
+              memcpy(s_vad_cache_buf, f->vad_cache, copy_b);
+              vad_cache_bytes = copy_b;
+            }
+          }
+        }
+        s_prev_afe_vad = f->vad_state;
+        afe_res = f;
+      }
+      if (!afe_res || fetched_samples <= 0) {
+        continue;
+      }
+      out_samples = fetched_samples;
+
+      // Apply 120 Hz High-Pass Filter on AEC-cleaned output
+      for (int i = 0; i < out_samples; i++) {
+        float x = (float)hpf_tmp[i];
+        float y = 0.954f * (hpf_y1 + x - hpf_x1);
+        hpf_x1 = x;
+        hpf_y1 = y;
+        if (y > 32767.0f) y = 32767.0f;
+        if (y < -32768.0f) y = -32768.0f;
+        chunk_mono[i] = (int16_t)y;
+      }
+    } else {
+      // Fallback: ES7210 2ch/32-bit -> mono 16-bit + 120 Hz High-Pass Filter
+      for (int i = 0; i < chunk_samples; i++) {
+        int32_t ch0 = (int32_t)(raw_chunk[CHANNELS * i + 0] >> 16);
+        int32_t ch1 = (int32_t)(raw_chunk[CHANNELS * i + 1] >> 16);
+        float x = (float)((ch0 + ch1) / 2);
+        float y = 0.954f * (hpf_y1 + x - hpf_x1);
+        hpf_x1 = x;
+        hpf_y1 = y;
+        if (y > 32767.0f) y = 32767.0f;
+        if (y < -32768.0f) y = -32768.0f;
+        chunk_mono[i] = (int16_t)y;
+      }
     }
 
-    float rms = compute_pcm_rms(chunk_mono, chunk_samples);
-    // ----------------------------------------------------------
-    // Keyword spotting – trigger interrupt on "assistant"
-    // ----------------------------------------------------------
-    // Keyword spotting disabled – RMS based detection only
-
+    float rms = compute_pcm_rms(chunk_mono, out_samples);
     int64_t t = now_ms();
 
-    // 0. While speaking, completely ignore microphone audio (voice barge-in disabled).
-    // The hardware lacks an AEC reference loop; without AEC, speaker output bleeds
-    // directly into the adjacent ES7210 microphones, causing false barge-in triggers
-    // and random audio pauses mid-sentence.
-    // To interrupt playback, the user can press the physical BOOT button (GPIO 0).
-    if (s_conv_state == CONV_STATE_SPEAKING) {
-      speech_accum_ms = silence_accum_ms = 0;
-      pre_chunks = wake_hits = 0;
-      continue;
+    // 0. While speaking, ONLY the "LIRA" wakeword on AEC-cleaned audio may barge in.
+    //    Uses MultiNet7 neural recognizer when available (falls back to formant detector).
+    static bool s_was_speaking = false;
+    static int s_think_hits = 0;
+    bool speaking_now = (s_conv_state == CONV_STATE_SPEAKING);
+    if ((speaking_now && !s_was_speaking) || s_clean_mn_on_speaking) {
+      s_clean_mn_on_speaking = false;
+      if (mn_data && multinet) {
+        multinet->clean(mn_data);
+      }
+      wakeword_reset();
     }
-    // Briefly mute the echo tail after the speaker stops.
-    if ((t - s_playback_ended_time_ms) < MIC_HOLDOFF_AFTER_PLAYBACK_MS) {
+    s_was_speaking = speaking_now;
+    if (s_conv_state != CONV_STATE_THINKING) {
+      s_think_hits = 0;
+    }
+    // 0. While speaking, ONLY neural WakeNet ('HEY KIRA') on AEC-cleaned audio may barge in.
+    //    Generic VAD / random speech / coughs / speaker echo must never interrupt.
+    wakeword_set_playback_active(speaking_now);
+    if (s_conv_state == CONV_STATE_SPEAKING) {
+      bool wakenet_barge = !captive_portal_is_active() && afe_wakenet_hit;
+
+      if (wakenet_barge) {
+        ESP_LOGI(TAG, "🛑 [BARGE-IN] WakeNet 'HEY KIRA' confirmed while speaking (rms=%.1f)! Interrupting playback.", rms);
+        request_interruption("hey kira barge-in");
+        if (afe_data && afe_handle && afe_handle->enable_wakenet) {
+          afe_handle->enable_wakenet(afe_data);
+        }
+        s_playback_ended_time_ms = 0; // allow immediate listening for the user's interrupting question
+        s_pending_wake_event = false;
+        speech_accum_ms = 0;
+        silence_accum_ms = 0;
+        pre_chunks = wake_hits = 0;
+        s_conv_state = CONV_STATE_LISTENING;
+        s_last_speech_time_ms = t;
+        update_led_state(CONV_STATE_LISTENING);
+        continue; // discard the "LIRA" trigger frame itself and wait cleanly for the doctor's question
+      } else {
+        speech_accum_ms = silence_accum_ms = 0;
+      }
+      // Keep a rolling two-frame pre-roll while assistant audio is playing.
+      if (s_conv_state == CONV_STATE_SPEAKING) {
+        memcpy(preroll, preroll + chunk_samples,
+               chunk_samples * sizeof(int16_t));
+        memcpy(preroll + chunk_samples, chunk_mono,
+               chunk_samples * sizeof(int16_t));
+        continue;
+      }
+    }
+    // Briefly mute the echo tail after the speaker stops (shorter when AEC is active).
+    int holdoff_ms = afe_data ? 120 : MIC_HOLDOFF_AFTER_PLAYBACK_MS;
+    if ((t - s_playback_ended_time_ms) < holdoff_ms) {
       speech_accum_ms = silence_accum_ms = 0;
       pre_chunks = wake_hits = 0;
       continue;
@@ -1176,20 +1632,35 @@ static void continuous_mic_stream_task(void *pvParameters) {
     // Ambient room noise, coughing, or random speech will NEVER wake up the device.
     if (s_conv_state == CONV_STATE_SLEEP || s_ws_sleep) {
       if (s_button_locked_sleep || (t - s_sleep_entered_ms) < 1500) {
+        if (mn_data && multinet) {
+          multinet->clean(mn_data);
+        }
         wakeword_reset();
         wake_hits = 0;
         continue; // Button-locked sleep ignores all mic/crowd noise until button is pressed again
       }
       if (s_sleep_countdown_active && strstr(s_sleep_countdown_reason, "goodbye") != NULL) {
+        if (mn_data && multinet) {
+          multinet->clean(mn_data);
+        }
         wakeword_reset();
         wake_hits = 0;
         continue; // Do not let goodbye echo/ambient noise cancel an explicit goodbye sleep countdown
       }
 
-      wakeword_result_t ww_res;
-      bool ww_hit = wakeword_feed_samples(chunk_mono, chunk_samples, &ww_res);
-      if (ww_hit) {
-        const char *trigger_name = ww_res.keyword;
+      // Only WakeNet9 ('HEY KIRA') wakes from SLEEP
+      const char *trigger_name = NULL;
+      bool ww_hit = false;
+      if (afe_wakenet_hit) {
+        trigger_name = "HEY KIRA";
+        ww_hit = true;
+        if (afe_data && afe_handle && afe_handle->enable_wakenet) {
+          afe_handle->enable_wakenet(afe_data);
+        }
+        ESP_LOGI(TAG, "🧠 [WakeNet SLEEP] Matched 'HEY KIRA' (rms=%.1f)", rms);
+      }
+      if (ww_hit && trigger_name) {
+        wakeword_reset();
         ESP_LOGI(TAG, "🎯 Wakeword detected in SLEEP: '%s'! Waking up instantly and switching to LISTENING...",
                  trigger_name);
         s_pending_wake_event = true;
@@ -1222,13 +1693,23 @@ static void continuous_mic_stream_task(void *pvParameters) {
         continue; // Do not let goodbye echo/ambient noise cancel an explicit goodbye sleep countdown
       }
 
-      wakeword_result_t ww_res;
-      bool ww_hit = wakeword_feed_samples(chunk_mono, chunk_samples, &ww_res);
-      if (ww_hit) {
+      // Only WakeNet9 ('HEY KIRA') activates from STANDBY
+      const char *standby_kw = NULL;
+      bool ww_hit = false;
+      if (afe_wakenet_hit) {
+        standby_kw = "HEY KIRA";
+        ww_hit = true;
+        if (afe_data && afe_handle && afe_handle->enable_wakenet) {
+          afe_handle->enable_wakenet(afe_data);
+        }
+        ESP_LOGI(TAG, "🧠 [WakeNet STANDBY] Matched 'HEY KIRA' (rms=%.1f)", rms);
+      }
+      if (ww_hit && standby_kw) {
+        wakeword_reset();
         if (captive_portal_is_active()) {
           continue; // Ignore wakewords while SoftAP Captive Portal Wi-Fi setup is running
         }
-        ESP_LOGI(TAG, "🎯 Wakeword confirmed in STANDBY: '%s'. Activating session.", ww_res.keyword);
+        ESP_LOGI(TAG, "🎯 Wakeword confirmed in STANDBY: '%s'. Activating session.", standby_kw);
         if (!ws_ready()) {
           // Reconnect runs in websocket_maintenance_task; never block the
           // real-time mic task while it repairs the connection.
@@ -1245,14 +1726,8 @@ static void continuous_mic_stream_task(void *pvParameters) {
         s_last_speech_time_ms = t;
         s_pending_wake_event = true;
         update_led_state(CONV_STATE_LISTENING);
-        if (pre_chunks > 0) {
-          int off = (2 - pre_chunks) * chunk_samples;
-          send_mic_audio_chunk(preroll + off,
-                               pre_chunks * CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000));
-        }
-        send_mic_audio_chunk(chunk_mono,
-                             CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000));
-        speech_accum_ms = chunk_duration_ms * WAKE_CONFIRM_CHUNKS;
+        // Do not flush wake-word preroll/trigger chunk so trailing syllables of 'Hey Kira' never leak into the question.
+        speech_accum_ms = 0;
         silence_accum_ms = 0;
         pre_chunks = wake_hits = 0;
       } else {
@@ -1271,9 +1746,10 @@ static void continuous_mic_stream_task(void *pvParameters) {
 
     // 3. LISTENING: stream to Gemini until the user stops talking
     if (s_conv_state == CONV_STATE_LISTENING) {
-      if (rms >= VAD_ACTIVE_THRESHOLD_RMS || speech_accum_ms > 0) {
+      bool listening_voice = aec_vad_speech || (rms >= VAD_ACTIVE_THRESHOLD_RMS);
+      if (listening_voice || speech_accum_ms > 0) {
         s_last_speech_time_ms = t;
-        if (rms >= VAD_ACTIVE_THRESHOLD_RMS) {
+        if (listening_voice) {
           speech_accum_ms += chunk_duration_ms;
           silence_accum_ms = 0;
         } else {
@@ -1283,9 +1759,13 @@ static void continuous_mic_stream_task(void *pvParameters) {
         if (ws_ready() && (s_session_ready || ((t - s_ws_connected_ms) >= 1500))) {
           if (s_pending_wake_event) {
             s_pending_wake_event = false;
-            const char *wake_evt = "{\"event\":\"user_utterance\",\"text\":\"Hello assistant\"}";
-            safe_ws_send_text(wake_evt, strlen(wake_evt), pdMS_TO_TICKS(300));
-            ESP_LOGI(TAG, "📤 Dispatched wake utterance event to Gemini");
+            if (preconn_count <= 3) {
+              const char *wake_evt = "{\"event\":\"user_utterance\",\"text\":\"Hello assistant\"}";
+              safe_ws_send_text(wake_evt, strlen(wake_evt), pdMS_TO_TICKS(300));
+              ESP_LOGI(TAG, "📤 Dispatched wake utterance event to Gemini");
+            } else {
+              ESP_LOGI(TAG, "📤 Skipping canned greeting; doctor already spoke %d buffered chunks", preconn_count);
+            }
           }
           if (preconn_count > 0) {
             for (int p = 0; p < preconn_count; p++) {
@@ -1295,8 +1775,15 @@ static void continuous_mic_stream_task(void *pvParameters) {
             ESP_LOGI(TAG, "📤 Flushed %d buffered speech chunks post-connect", preconn_count);
             preconn_count = 0;
           }
+          if (speech_accum_ms == chunk_duration_ms && listening_voice && vad_cache_bytes > 0) {
+            for (int off = 0; off < vad_cache_bytes; off += 2048) {
+              int seg = vad_cache_bytes - off;
+              if (seg > 2048) seg = 2048;
+              send_mic_audio_chunk(((const uint8_t *)s_vad_cache_buf) + off, seg, pdMS_TO_TICKS(100));
+            }
+          }
           if (send_mic_audio_chunk(chunk_mono,
-                                   CHUNK_MONO_BYTES, pdMS_TO_TICKS(1000)) < 0) {
+                                   CHUNK_MONO_BYTES, pdMS_TO_TICKS(500)) < 0) {
             ESP_LOGW(TAG, "Failed to stream PCM frame!");
           }
         } else {
@@ -1313,11 +1800,16 @@ static void continuous_mic_stream_task(void *pvParameters) {
                      "Waiting for Gemini...",
                      speech_accum_ms, silence_accum_ms);
             const char *eot = "{\"event\":\"audio_end\"}";
-            if (ws_ready())
-              safe_ws_send_text(eot, strlen(eot), pdMS_TO_TICKS(500));
-            s_conv_state = CONV_STATE_THINKING;
-            s_last_speech_time_ms = t;
-            update_led_state(CONV_STATE_THINKING);
+            if (ws_ready() && safe_ws_send_text(eot, strlen(eot), pdMS_TO_TICKS(500)) >= 0) {
+              s_conv_state = CONV_STATE_THINKING;
+              s_last_speech_time_ms = t;
+              update_led_state(CONV_STATE_THINKING);
+            } else {
+              ESP_LOGW(TAG, "WebSocket not ready for audio_end; returning to Standby.");
+              s_conv_state = CONV_STATE_STANDBY;
+              s_last_speech_time_ms = t;
+              update_led_state(CONV_STATE_STANDBY);
+            }
             // NOTE: no ring-buffer flush here. Gemini may already be replying
             // and a flush would delete the first words of the answer.
           } else {
@@ -1337,10 +1829,15 @@ static void continuous_mic_stream_task(void *pvParameters) {
       continue;
     }
 
-    // 4. THINKING: wait for audio / turn_complete, but keep listening if doctor
-    // speaks deliberately (require RMS >= 160.0 to prevent room noise from aborting thinking)!
+    // 4. THINKING: wait for audio / turn_complete, only abort if AFE VAD confirms real speech
     if (s_conv_state == CONV_STATE_THINKING) {
-      if (rms >= 160.0f) {
+      if ((afe_data ? aec_vad_speech : true) && rms >= 160.0f) {
+        s_think_hits++;
+      } else {
+        s_think_hits = 0;
+      }
+      if (s_think_hits >= 4) {
+        s_think_hits = 0;
         ESP_LOGI(TAG,
                  "🗣️ Doctor speaking (RMS %.1f) during thinking. Resuming "
                  "active listening.",
@@ -1361,7 +1858,9 @@ static void continuous_mic_stream_task(void *pvParameters) {
         ESP_LOGW(TAG,
                  "⚠️ Thinking timeout after %d ms. Returning to Standby.",
                  GEMINI_RESPONSE_TIMEOUT_MS);
+        s_think_hits = 0;
         cancel_sleep_countdown();
+        flush_playback_ringbuffer();
         s_conv_state = CONV_STATE_STANDBY;
         s_last_speech_time_ms = t;
         update_led_state(CONV_STATE_STANDBY);
@@ -1467,8 +1966,8 @@ static void gpio_button_task(void *pvParameters) {
         ESP_LOGI(TAG, "🔊 Volume UP: %d%%", v);
         show_volume(v);
       }
-      if ((port1 & 0x04) == 0 &&
-          (prev_port1 & 0x04) != 0) { // Button 2: Vol -15
+      if ((port1 & 0x08) == 0 &&
+          (prev_port1 & 0x08) != 0) { // Button 4 (0x08): Vol -15
         int v = bsp_board_get_volume() - 15;
         if (v < 0)
           v = 0;
@@ -1476,11 +1975,11 @@ static void gpio_button_task(void *pvParameters) {
         ESP_LOGI(TAG, "🔉 Volume DOWN: %d%%", v);
         show_volume(v);
       }
-      if ((port1 & 0x08) == 0 && (prev_port1 & 0x08) != 0) { // Button 4: K3/SET pressed
+      if ((port1 & 0x04) == 0 && (prev_port1 & 0x04) != 0) { // Button 2 (0x04): SET pressed
         prev_set_pressed = true;
         set_press_start_ms = now_ms();
         set_long_handled = false;
-      } else if ((port1 & 0x08) != 0 && (prev_port1 & 0x08) == 0) { // K3/SET released
+      } else if ((port1 & 0x04) != 0 && (prev_port1 & 0x04) == 0) { // SET released
         if (prev_set_pressed && !set_long_handled) {
           if (s_conv_state == CONV_STATE_SLEEP || s_ws_sleep) {
             ESP_LOGI(TAG, "🔘 [SET_BUTTON] Waking up and opening WebSocket...");
@@ -1756,6 +2255,17 @@ static void play_local_chime(void) {
 }
 
 // ==========================================================
+// -----------------------------------------------------------------------------
+// Firmware Entry Point: app_main()
+// Boot sequence:
+//   1. Init audio board (I2C, speaker amp, ES7210 mics, ES8311 DAC) & wakeword
+//   2. Init NVS flash & RGB LEDs, then resolve permanent SPK-XXXXXX device ID
+//   3. Create WebSocket mutexes & 64 KB audio playback ring buffer
+//   4. Start playback, button, and USB serial tasks
+//   5. Connect to Wi-Fi (or launch Captive Portal if unreachable) & sync clock
+//   6. Load server/role overrides from NVS, open WebSocket, and start mic/LED/
+//      heartbeat/reconnect tasks
+// -----------------------------------------------------------------------------
 void app_main(void) {
   ESP_LOGI(TAG, "================================================");
   ESP_LOGI(TAG, " ESP32-S3 Continuous Full-Duplex Voice Assistant");
@@ -1838,8 +2348,9 @@ void app_main(void) {
   }
 
   s_audio_play_rb = xRingbufferCreate(PLAYBACK_RB_SIZE, RINGBUF_TYPE_BYTEBUF);
-  if (!s_audio_play_rb) {
-    ESP_LOGE(TAG, "Failed to create playback ring buffer!");
+  s_aec_ref_rb = xRingbufferCreate(16384, RINGBUF_TYPE_BYTEBUF);
+  if (!s_audio_play_rb || !s_aec_ref_rb) {
+    ESP_LOGE(TAG, "Failed to create audio ring buffers!");
     rgb_led_set_all_hex(LED_COLOR_ERROR);
     return;
   }
@@ -1940,7 +2451,7 @@ void app_main(void) {
   xTaskCreatePinnedToCore(heartbeat_task, "heartbeat_task", 4096, NULL, 3,
                           NULL, 0);
 
-  xTaskCreatePinnedToCore(continuous_mic_stream_task, "mic_stream_task", 10240,
+  xTaskCreatePinnedToCore(continuous_mic_stream_task, "mic_stream_task", 16384,
                           NULL, 9, NULL, 1);
 
   ESP_LOGI(TAG, "✅ Free heap after all tasks: %lu bytes",

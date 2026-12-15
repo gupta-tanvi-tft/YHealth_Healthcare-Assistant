@@ -1,4 +1,12 @@
-"""Builds a compact, lossless clinical persona dossier from all 13 API 2 sections."""
+"""
+===============================================================================
+persona/builder.py — Clinical Patient Dossier Builder
+===============================================================================
+Takes the huge raw JSON returned by YHealth API 2 (full patient persona) and
+runs all 13 section parsers so the AI gets a clean, compact, easy-to-read
+summary without losing any important medical facts.
+===============================================================================
+"""
 
 from __future__ import annotations
 
@@ -20,6 +28,7 @@ from .parsers import (
     parse_weight,
 )
 
+# Ordered list of (output_key, parser_function) for all 13 clinical sections
 SECTION_PARSERS: tuple[tuple[str, Callable[[dict], dict | None]], ...] = (
     ("identity", parse_identity),
     ("care_team", parse_care_team),
@@ -42,18 +51,21 @@ def build_persona_context(raw_data: dict) -> dict[str, Any]:
     if not isinstance(raw_data, dict):
         return {}
 
+    # Unwrap nested {"persona": {"data": ...}} envelopes if present
     p = raw_data.get("persona", raw_data)
     if isinstance(p, dict) and isinstance(p.get("data"), dict):
         p = p["data"]
     if not isinstance(p, dict):
         return {}
 
+    # Run each section parser and keep only non-empty sections
     dossier: dict[str, Any] = {}
     for key, parser in SECTION_PARSERS:
         parsed = parser(p)
         if parsed:
             dossier[key] = parsed
 
+    # Attach critical top-level metadata: emergency flags, short clinical summary, safety alerts
     meta = p.get("_meta") if isinstance(p.get("_meta"), dict) else {}
     if isinstance(meta.get("emergency_flags"), dict) and meta["emergency_flags"]:
         dossier["emergency_flags"] = meta["emergency_flags"]
@@ -70,6 +82,7 @@ def build_persona_context(raw_data: dict) -> dict[str, Any]:
             for a in alerts[:5] if isinstance(a, dict) and a.get("alert")
         ]
 
+    # Include computed metabolic scores if available
     derived = p.get("derived_health_signals") if isinstance(p.get("derived_health_signals"), dict) else {}
     m_scores = derived.get("metabolic_health_scores")
     if isinstance(m_scores, dict) and any(v is not None for v in m_scores.values()):

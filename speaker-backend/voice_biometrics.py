@@ -1,3 +1,16 @@
+"""
+===============================================================================
+voice_biometrics.py — Doctor Voiceprint Enrollment & Speaker Verification
+===============================================================================
+Extracts a 64-number acoustic "fingerprint" (MFCC vocal tract shape + pitch F0)
+from 16 kHz PCM audio so the speaker can verify whether the person talking is
+actually the enrolled doctor.
+  - extract_voiceprint()    : turns raw voice audio into a 64-dim vector + pitch
+  - verify_speaker_match()  : compares live voiceprint vs enrolled voiceprint
+  - enroll_doctor_voice()   : averages 1-3 enrollment clips and saves to JSON
+===============================================================================
+"""
+
 import os
 import json
 from datetime import datetime, timezone

@@ -1,4 +1,13 @@
-"""Clean Python ports of the 13 YHealth clinical persona section parsers."""
+"""
+===============================================================================
+persona/parsers.py — 13 Clinical Data Section Parsers
+===============================================================================
+Each `parse_*()` function extracts one clean medical category from the raw
+API 2 patient JSON (identity, care team, diagnoses/allergies, symptoms, meals,
+glucometer, CGM, blood pressure, weight, face scan, activity, labs, meds),
+fixes corrupted/missing values where safe, and drops empty noise.
+===============================================================================
+"""
 
 from __future__ import annotations
 
@@ -7,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+# Return `default` when a value is None, blank whitespace, or an empty list/dict
 def _safe(val: Any, default: Any = None) -> Any:
     if val is None:
         return default
@@ -17,6 +27,7 @@ def _safe(val: Any, default: Any = None) -> Any:
     return val
 
 
+# Convert a Unix timestamp (seconds) into a readable YYYY-MM-DD UTC date string
 def _fmt_epoch(ts: Any) -> str | None:
     if not isinstance(ts, (int, float)) or ts <= 0:
         return None
@@ -26,6 +37,7 @@ def _fmt_epoch(ts: Any) -> str | None:
         return None
 
 
+# Safely convert a value to float (rejecting booleans and non-numeric strings)
 def _num(val: Any) -> float | None:
     if isinstance(val, bool) or val is None:
         return None
